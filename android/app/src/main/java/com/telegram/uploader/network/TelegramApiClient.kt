@@ -1,28 +1,170 @@
 package com.telegram.uploader.network
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.net.Uri
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.os.Build
+import android.util.Log
+import android.webkit.MimeTypeMap
+import com.telegram.uploader.data.db.AppDatabaseHelper
+import com.telegram.uploader.data.db.CloudCompletedFileRecord
+import com.telegram.uploader.data.db.CloudDialogRecord
+import com.telegram.uploader.data.db.CloudHiddenRecord
+import com.telegram.uploader.data.db.CloudMigrationRecord
+import com.telegram.uploader.data.db.CloudSyncSnapshot
+import com.telegram.uploader.data.db.KnownFileSignature
 import com.telegram.uploader.data.model.TelegramDialog
 import com.telegram.uploader.data.model.UploadTask
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Dns
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.URLEncoder
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
+import kotlin.coroutines.resume
+
+data class DesktopSyncResult(
+    val normalizedBaseUrl: String,
+    val dialogs: List<TelegramDialog>,
+    val completedFiles: List<KnownFileSignature>,
+    val migrations: Map<String, String> = emptyMap()
+)
+
+data class CloudSyncResult(
+    val channelId: String,
+    val channelTitle: String,
+    val uploaded: Boolean,
+    val dialogsCount: Int,
+    val hiddenCount: Int,
+    val migrationsCount: Int,
+    val completedFilesCount: Int,
+    val message: String
+)
 
 class TelegramApiClient private constructor() {
 
+    private val dohBootstrapClient = OkHttpClient.Builder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .build()
+
+    @Volatile
+    private var cachedTelegramAddrs: List<InetAddress> = emptyList()
+    @Volatile
+    private var cachedTelegramAddrsAtMs: Long = 0L
+
+    private fun resolveViaDoh(hostname: String): List<InetAddress> {
+        val now = System.currentTimeMillis()
+        val cached = cachedTelegramAddrs
+        if (cached.isNotEmpty() && (now - cachedTelegramAddrsAtMs) < 5 * 60 * 1000L) {
+            return cached
+        }
+        val urls = listOf(
+            "https://1.1.1.1/dns-query?name=${URLEncoder.encode(hostname, "UTF-8")}&type=A",
+            "https://8.8.8.8/resolve?name=${URLEncoder.encode(hostname, "UTF-8")}&type=A"
+        )
+        for (url in urls) {
+            try {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Accept", "application/dns-json")
+                    .get()
+                    .build()
+                dohBootstrapClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val body = resp.body?.string() ?: return@use
+                    val answers = JSONObject(body).optJSONArray("Answer") ?: return@use
+                    val resolved = mutableListOf<InetAddress>()
+                    for (i in 0 until answers.length()) {
+                        val ans = answers.optJSONObject(i) ?: continue
+                        if (ans.optInt("type", 0) == 1) {
+                            val ipStr = ans.optString("data", "").trim()
+                            if (ipStr.isNotEmpty()) {
+                                val addr = InetAddress.getByName(ipStr)
+                                resolved.add(InetAddress.getByAddress(hostname, addr.address))
+                            }
+                        }
+                    }
+                    if (resolved.isNotEmpty()) {
+                        cachedTelegramAddrs = resolved
+                        cachedTelegramAddrsAtMs = now
+                        Log.i(TAG, "Resolved $hostname via DoH fallback: ${resolved.joinToString { it.hostAddress ?: "" }}")
+                        return resolved
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "DoH lookup failed ($url): ${e.message}")
+            }
+        }
+        return emptyList()
+    }
+
+    // Prefer IPv4 first and fall back to DoH for api.telegram.org if Private DNS hiccups
+    private val ipv4FirstDns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            return try {
+                val all = Dns.SYSTEM.lookup(hostname)
+                val (v4, v6) = all.partition { it is Inet4Address }
+                (v4 + v6).ifEmpty { throw UnknownHostException(hostname) }
+            } catch (e: UnknownHostException) {
+                if (hostname.equals("api.telegram.org", ignoreCase = true)) {
+                    val fallback = resolveViaDoh(hostname)
+                    if (fallback.isNotEmpty()) return fallback
+                }
+                throw e
+            }
+        }
+    }
+
     private val httpClient = OkHttpClient.Builder()
+        .dns(ipv4FirstDns)
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(180, TimeUnit.SECONDS)
         .writeTimeout(90, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
+    // Fast metadata/discovery client so group refresh never hangs when offline
+    private val fastHttpClient = httpClient.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .writeTimeout(8, TimeUnit.SECONDS)
+        .build()
+
+    private val cloudHttpClient = httpClient.newBuilder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    private val cloudSyncMutex = Mutex()
+
     companion object {
+        private const val TAG = "TelegramApiClient"
         private const val BASE_URL = "https://api.telegram.org/bot"
 
         @Volatile
@@ -35,93 +177,298 @@ class TelegramApiClient private constructor() {
         }
     }
 
-    suspend fun getMe(botToken: String): Result<JSONObject> = withContext(Dispatchers.IO) {
-        try {
-            val url = "$BASE_URL$botToken/getMe"
-            val request = Request.Builder().url(url).get().build()
-            val response = httpClient.newCall(request).execute()
-            val body = response.body?.string() ?: ""
+    private fun normalizeToken(rawToken: String): String {
+        return rawToken.replace(Regex("\\s+"), "")
+    }
 
-            if (!response.isSuccessful) {
-                return@withContext Result.failure(IOException("Telegram HTTP ${response.code}: $body"))
+    private fun formatError(t: Throwable): IOException {
+        if (t is IOException && !t.message.isNullOrBlank()) return t
+        val type = t.javaClass.simpleName.ifBlank { "Error" }
+        val msg = t.message?.takeIf { it.isNotBlank() }
+            ?: t.cause?.message?.takeIf { it.isNotBlank() }
+            ?: "No details"
+        return IOException("$type: $msg", t)
+    }
+
+    private fun parseDialogFromChatObj(chatObj: JSONObject): TelegramDialog {
+        val chatId = chatObj.optLong("id").toString()
+        val username = chatObj.optString("username", "")
+        val title = chatObj.optString("title").ifEmpty {
+            val first = chatObj.optString("first_name", "")
+            val last = chatObj.optString("last_name", "")
+            "$first $last".trim().ifEmpty {
+                if (username.isNotEmpty()) "@$username" else chatId
             }
+        }
+        val type = chatObj.optString("type", "group")
+        return TelegramDialog(id = chatId, title = title, type = type)
+    }
 
-            val json = JSONObject(body)
-            if (json.optBoolean("ok")) {
-                Result.success(json.getJSONObject("result"))
-            } else {
-                Result.failure(IOException(json.optString("description", "Unknown error")))
+    suspend fun getMe(botToken: String): Result<JSONObject> = withContext(Dispatchers.IO) {
+        val token = normalizeToken(botToken)
+        if (token.isEmpty()) {
+            return@withContext Result.failure(IOException("Bot token is empty"))
+        }
+        try {
+            val url = "$BASE_URL$token/getMe"
+            val request = Request.Builder().url(url).get().build()
+            fastHttpClient.newCall(request).execute().use { response ->
+                val body = response.body?.string() ?: ""
+
+                if (!response.isSuccessful) {
+                    val desc = try {
+                        JSONObject(body).optString("description", "")
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    val detail = if (desc.isNotEmpty()) "HTTP ${response.code}: $desc" else "Telegram HTTP ${response.code}: $body"
+                    return@withContext Result.failure(IOException(detail))
+                }
+
+                val json = JSONObject(body)
+                if (json.optBoolean("ok")) {
+                    Result.success(json.getJSONObject("result"))
+                } else {
+                    Result.failure(IOException(json.optString("description", "Unknown error")))
+                }
             }
         } catch (e: Exception) {
-            Result.failure(e)
+            Log.e(TAG, "getMe failed", e)
+            Result.failure(formatError(e))
+        }
+    }
+
+    suspend fun resolveChat(botToken: String, chatIdOrUsername: String): Result<TelegramDialog> = withContext(Dispatchers.IO) {
+        val token = normalizeToken(botToken)
+        val cleanChat = chatIdOrUsername.trim()
+        if (token.isEmpty() || cleanChat.isEmpty()) {
+            return@withContext Result.failure(IOException("Bot token and chat target are required"))
+        }
+        try {
+            val encodedChat = URLEncoder.encode(cleanChat, "UTF-8")
+            val url = "$BASE_URL$token/getChat?chat_id=$encodedChat"
+            val request = Request.Builder().url(url).get().build()
+            fastHttpClient.newCall(request).execute().use { response ->
+                val body = response.body?.string() ?: ""
+                if (!response.isSuccessful) {
+                    val desc = try {
+                        JSONObject(body).optString("description", "HTTP ${response.code}")
+                    } catch (_: Exception) {
+                        "HTTP ${response.code}"
+                    }
+                    return@withContext Result.failure(IOException(desc))
+                }
+                val json = JSONObject(body)
+                if (json.optBoolean("ok")) {
+                    Result.success(parseDialogFromChatObj(json.getJSONObject("result")))
+                } else {
+                    Result.failure(IOException(json.optString("description", "Could not resolve chat")))
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "resolveChat failed for $cleanChat", e)
+            Result.failure(formatError(e))
         }
     }
 
     suspend fun getRecentDialogs(
         botToken: String,
-        fallbackChatIds: List<String> = emptyList()
+        fallbackChatIds: List<String> = emptyList(),
+        onMigrationsDiscovered: ((Map<String, String>) -> Unit)? = null
     ): Result<List<TelegramDialog>> = withContext(Dispatchers.IO) {
+        val token = normalizeToken(botToken)
+        if (token.isEmpty()) {
+            return@withContext Result.failure(IOException("Bot token not configured"))
+        }
         try {
             val dialogsMap = linkedMapOf<String, TelegramDialog>()
+            val discoveredMigrations = linkedMapOf<String, String>()
+            var updatesError: Exception? = null
 
             try {
-                val url = "$BASE_URL$botToken/getUpdates?limit=100"
-                val request = Request.Builder().url(url).get().build()
-                val response = httpClient.newCall(request).execute()
-                val body = response.body?.string() ?: ""
-                if (response.isSuccessful) {
-                    val json = JSONObject(body)
-                    if (json.optBoolean("ok")) {
-                        val updates = json.getJSONArray("result")
-                        for (i in 0 until updates.length()) {
-                            val update = updates.getJSONObject(i)
-                            val chatObj = update.optJSONObject("message")?.optJSONObject("chat")
-                                ?: update.optJSONObject("channel_post")?.optJSONObject("chat")
-                                ?: update.optJSONObject("my_chat_member")?.optJSONObject("chat")
+                val allowedJson = JSONArray(
+                    listOf(
+                        "message",
+                        "edited_message",
+                        "channel_post",
+                        "edited_channel_post",
+                        "my_chat_member",
+                        "chat_member",
+                        "chat_join_request"
+                    )
+                ).toString()
+                val encodedAllowed = URLEncoder.encode(allowedJson, "UTF-8")
+                var nextOffset: Long? = null
 
-                            if (chatObj != null) {
-                                val chatId = chatObj.optLong("id").toString()
-                                val title = chatObj.optString("title").ifEmpty {
-                                    val first = chatObj.optString("first_name", "")
-                                    val last = chatObj.optString("last_name", "")
-                                    "$first $last".trim().ifEmpty { chatId }
+                for (page in 0 until 5) {
+                    val offsetPart = if (nextOffset != null) "&offset=$nextOffset" else ""
+                    val url = "$BASE_URL$token/getUpdates?limit=100&allowed_updates=$encodedAllowed$offsetPart"
+                    val request = Request.Builder().url(url).get().build()
+                    var pageCount = 0
+                    var maxUpdateId: Long? = null
+
+                    fastHttpClient.newCall(request).execute().use { response ->
+                        val body = response.body?.string() ?: ""
+                        if (response.isSuccessful) {
+                            val json = JSONObject(body)
+                            if (json.optBoolean("ok")) {
+                                val updates = json.getJSONArray("result")
+                                pageCount = updates.length()
+                                for (i in 0 until updates.length()) {
+                                    val update = updates.getJSONObject(i)
+                                    val uid = update.optLong("update_id", -1L)
+                                    if (uid >= 0L) {
+                                        maxUpdateId = if (maxUpdateId == null) uid else maxOf(maxUpdateId!!, uid)
+                                    }
+                                    val myMember = update.optJSONObject("my_chat_member")
+                                    if (myMember != null) {
+                                        val newStatus = myMember.optJSONObject("new_chat_member")?.optString("status", "") ?: ""
+                                        if (newStatus == "left" || newStatus == "kicked") {
+                                            continue
+                                        }
+                                    }
+                                    val msgObj = update.optJSONObject("message")
+                                        ?: update.optJSONObject("edited_message")
+                                    val containerObj = myMember
+                                        ?: msgObj
+                                        ?: update.optJSONObject("channel_post")
+                                        ?: update.optJSONObject("edited_channel_post")
+                                        ?: update.optJSONObject("chat_member")
+                                        ?: update.optJSONObject("chat_join_request")
+                                    val chatObj = containerObj?.optJSONObject("chat")
+
+                                    if (chatObj != null && chatObj.optString("type", "") != "private") {
+                                        val dialog = parseDialogFromChatObj(chatObj)
+                                        val migTo = msgObj?.optLong("migrate_to_chat_id", 0L) ?: 0L
+                                        val migFrom = msgObj?.optLong("migrate_from_chat_id", 0L) ?: 0L
+                                        if (migTo != 0L) {
+                                            val oldId = dialog.id
+                                            val newId = migTo.toString()
+                                            discoveredMigrations[oldId] = newId
+                                            dialogsMap.remove(oldId)
+                                            dialogsMap[newId] = dialog.copy(id = newId, type = "supergroup")
+                                        } else {
+                                            if (migFrom != 0L) {
+                                                val oldId = migFrom.toString()
+                                                discoveredMigrations[oldId] = dialog.id
+                                                dialogsMap.remove(oldId)
+                                            }
+                                            if (!discoveredMigrations.containsKey(dialog.id)) {
+                                                dialogsMap[dialog.id] = dialog
+                                            }
+                                        }
+                                    }
                                 }
-                                val type = chatObj.optString("type", "group")
-                                dialogsMap[chatId] = TelegramDialog(id = chatId, title = title, type = type)
                             }
+                        } else {
+                            val desc = try {
+                                JSONObject(body).optString("description", "HTTP ${response.code}")
+                            } catch (_: Exception) {
+                                "HTTP ${response.code}"
+                            }
+                            updatesError = IOException(desc)
                         }
                     }
+
+                    // Advance offset only if 100-item page cap is reached so Mac app still receives recent updates
+                    if (pageCount < 100 || maxUpdateId == null) break
+                    nextOffset = maxUpdateId + 1
                 }
-            } catch (_: Exception) {
-                // Continue to cached getChat lookups even if getUpdates fails or is rate-limited
+            } catch (e: Exception) {
+                Log.w(TAG, "getUpdates lookup failed: ${e.message}")
+                updatesError = formatError(e)
             }
 
-            // Refresh all previously known/cached target chats via getChat even if getUpdates expired
-            for (cid in fallbackChatIds) {
-                if (cid.isNotBlank() && !dialogsMap.containsKey(cid)) {
-                    try {
-                        val cUrl = "$BASE_URL$botToken/getChat?chat_id=$cid"
-                        val cReq = Request.Builder().url(cUrl).get().build()
-                        val cResp = httpClient.newCall(cReq).execute()
-                        val cBody = cResp.body?.string() ?: ""
-                        if (cResp.isSuccessful) {
-                            val cJson = JSONObject(cBody)
-                            if (cJson.optBoolean("ok")) {
-                                val cObj = cJson.getJSONObject("result")
-                                val title = cObj.optString("title").ifEmpty { cid }
-                                val type = cObj.optString("type", "group")
-                                dialogsMap[cid] = TelegramDialog(id = cid, title = title, type = type)
-                            }
-                        }
-                    } catch (_: Exception) {
-                        // Ignore individual lookup errors offline
+            if (discoveredMigrations.isNotEmpty()) {
+                onMigrationsDiscovered?.invoke(discoveredMigrations.toMap())
+            }
+
+            // Refresh all previously known/cached target chats concurrently via getChat
+            val toResolve = fallbackChatIds
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !dialogsMap.containsKey(it) && !discoveredMigrations.containsKey(it) }
+                .distinct()
+            if (toResolve.isNotEmpty()) {
+                val resolvedList = coroutineScope {
+                    toResolve.map { cid ->
+                        async { resolveChat(token, cid).getOrNull() }
+                    }.awaitAll()
+                }
+                resolvedList.filterNotNull().forEach { dialog ->
+                    if (!discoveredMigrations.containsKey(dialog.id)) {
+                        dialogsMap[dialog.id] = dialog
                     }
                 }
             }
 
-            Result.success(dialogsMap.values.toList())
+            if (dialogsMap.isEmpty() && updatesError != null && fallbackChatIds.isEmpty()) {
+                Result.failure(updatesError!!)
+            } else {
+                Result.success(dialogsMap.values.toList())
+            }
         } catch (e: Exception) {
-            Result.failure(e)
+            Log.e(TAG, "getRecentDialogs failed", e)
+            Result.failure(formatError(e))
+        }
+    }
+
+    private fun ensureFileExtension(fileName: String, mimeType: String): String {
+        if (fileName.contains('.') && fileName.substringAfterLast('.').length in 1..6) {
+            return fileName
+        }
+        val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)?.lowercase()
+        return if (!ext.isNullOrBlank()) "$fileName.$ext" else fileName
+    }
+
+    /**
+     * Checks Telegram Bot API sendPhoto limits:
+     * - <= 10 MB file size
+     * - Standard web format (JPEG, PNG, GIF, WEBP — not HEIC/HEIF/DNG/RAW)
+     * - width + height <= 10,000 px and aspect ratio <= 20:1 (OnePlus 50MP photos exceed 10,000 px!)
+     * Returns true when the image must be sent via sendDocument instead to avoid PHOTO_INVALID_DIMENSIONS.
+     */
+    private fun shouldSendPhotoAsDocument(
+        context: Context,
+        uri: Uri,
+        fileName: String,
+        mimeType: String,
+        fileSize: Long
+    ): Boolean {
+        if (fileSize > 10L * 1024L * 1024L) {
+            Log.i(TAG, "Routing >10MB image '$fileName' ($fileSize bytes) to sendDocument.")
+            return true
+        }
+        val lowerMime = mimeType.lowercase()
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        val allowedMimes = setOf("image/jpeg", "image/jpg", "image/png", "image/gif", "image/webp")
+        val allowedExts = setOf("", "jpg", "jpeg", "png", "gif", "webp")
+        if ((lowerMime.startsWith("image/") && lowerMime !in allowedMimes) || ext !in allowedExts) {
+            Log.i(TAG, "Routing non-JPEG/PNG/WEBP image '$fileName' ($mimeType) to sendDocument.")
+            return true
+        }
+        return try {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, opts)
+            }
+            val w = opts.outWidth
+            val h = opts.outHeight
+            if (w <= 0 || h <= 0) {
+                Log.i(TAG, "Could not decode image bounds for '$fileName'; routing to sendDocument.")
+                true
+            } else {
+                val sum = w + h
+                val maxDim = maxOf(w, h)
+                val minDim = maxOf(1, minOf(w, h))
+                val invalid = sum > 10000 || (maxDim.toDouble() / minDim.toDouble()) > 20.0
+                if (invalid) {
+                    Log.i(TAG, "Image '$fileName' (${w}x${h}, sum=$sum) exceeds sendPhoto limits; routing to sendDocument.")
+                }
+                invalid
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Image dimension probe failed for '$fileName': ${e.message}")
+            false
         }
     }
 
@@ -129,77 +476,806 @@ class TelegramApiClient private constructor() {
         context: Context,
         botToken: String,
         task: UploadTask,
-        onProgress: (bytesUploaded: Long, totalBytes: Long) -> Unit
+        onProgress: (bytesUploaded: Long, totalBytes: Long) -> Unit,
+        onCallCreated: ((okhttp3.Call) -> Unit)? = null,
+        isAborted: (() -> Boolean)? = null
     ): Result<Long> = withContext(Dispatchers.IO) {
+        val token = normalizeToken(botToken)
         try {
             val uri = Uri.parse(task.uriString)
+            val safeUploadName = ensureFileExtension(task.fileName, task.mimeType)
             val isDoc = task.forceDocument || task.mediaType == "document"
-            val endpoint = when {
+            var activeEndpoint = when {
                 isDoc -> "sendDocument"
                 task.mediaType == "video" -> "sendVideo"
                 task.mediaType == "audio" -> "sendAudio"
-                task.mediaType == "photo" -> "sendPhoto"
+                task.mediaType == "photo" -> {
+                    if (shouldSendPhotoAsDocument(context, uri, safeUploadName, task.mimeType, task.fileSize)) {
+                        "sendDocument"
+                    } else {
+                        "sendPhoto"
+                    }
+                }
                 else -> "sendDocument"
             }
 
-            val fileParamName = when (endpoint) {
-                "sendVideo" -> "video"
-                "sendPhoto" -> "photo"
-                "sendAudio" -> "audio"
-                else -> "document"
+            fun buildMultipart(targetChatId: String, endpoint: String): MultipartBody {
+                val fileParamName = when (endpoint) {
+                    "sendVideo" -> "video"
+                    "sendPhoto" -> "photo"
+                    "sendAudio" -> "audio"
+                    else -> "document"
+                }
+
+                val progressBody = ProgressRequestBody(
+                    context = context,
+                    uri = uri,
+                    mimeType = task.mimeType,
+                    totalBytes = task.fileSize,
+                    onProgress = onProgress,
+                    isAborted = isAborted
+                )
+
+                val multipartBuilder = MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart("chat_id", targetChatId)
+
+                val includeFilename = com.telegram.uploader.data.db.AppDatabaseHelper
+                    .getInstance(context)
+                    .getSetting("include_filename_in_caption", "true") == "true"
+                val rawCaption = task.caption.trim()
+                val finalCaption = if (includeFilename && task.fileName.isNotBlank()) {
+                    when {
+                        rawCaption.isEmpty() -> task.fileName
+                        !rawCaption.contains(task.fileName) -> "$rawCaption\n📎 ${task.fileName}"
+                        else -> rawCaption
+                    }
+                } else {
+                    rawCaption
+                }
+                if (finalCaption.isNotEmpty()) {
+                    multipartBuilder.addFormDataPart("caption", finalCaption)
+                }
+
+                // STREAMING ATTRIBUTE: Enable Telegram inline progressive player streaming for video
+                if (endpoint == "sendVideo" && !task.forceDocument) {
+                    multipartBuilder.addFormDataPart("supports_streaming", "true")
+                }
+
+                multipartBuilder.addFormDataPart(fileParamName, safeUploadName, progressBody)
+                return multipartBuilder.build()
             }
 
-            val progressBody = ProgressRequestBody(
-                context = context,
-                uri = uri,
-                mimeType = task.mimeType,
-                totalBytes = task.fileSize,
-                onProgress = onProgress
-            )
+            var activeChatId = task.targetChat
+            var retriedMigration = false
+            var fellBackToDocument = false
+            var rateLimitRetries = 0
+            while (true) {
+                if (isAborted?.invoke() == true) {
+                    return@withContext Result.failure(IOException("Upload paused by user"))
+                }
+                val request = Request.Builder()
+                    .url("$BASE_URL$token/$activeEndpoint")
+                    .post(buildMultipart(activeChatId, activeEndpoint))
+                    .build()
 
-            val multipartBuilder = MultipartBody.Builder()
-                .setType(MultipartBody.FORM)
-                .addFormDataPart("chat_id", task.targetChat)
+                val call = httpClient.newCall(request)
+                onCallCreated?.invoke(call)
+                call.execute().use { response ->
+                    val responseBody = response.body?.string() ?: ""
 
-            if (task.caption.isNotEmpty()) {
-                multipartBuilder.addFormDataPart("caption", task.caption)
+                    if (!response.isSuccessful) {
+                        val errJson = try { JSONObject(responseBody) } catch (_: Exception) { null }
+                        val paramsObj = errJson?.optJSONObject("parameters")
+                        val migratedId = paramsObj?.optLong("migrate_to_chat_id", 0L) ?: 0L
+                        if (!retriedMigration && migratedId != 0L) {
+                            retriedMigration = true
+                            activeChatId = migratedId.toString()
+                            Log.i(TAG, "Chat ${task.targetChat} migrated to supergroup $activeChatId; retrying upload.")
+                            return@use
+                        }
+
+                        if (response.code == 429 && rateLimitRetries < 3) {
+                            val retryAfter = (paramsObj?.optInt("retry_after", 5) ?: 5).coerceIn(1, 60)
+                            rateLimitRetries++
+                            Log.w(TAG, "Telegram 429 FloodWait (${retryAfter}s) on ${task.fileName}; waiting...")
+                            delay((retryAfter + 1) * 1000L)
+                            return@use
+                        }
+
+                        val errorMsg = errJson?.optString("description", "HTTP ${response.code}")
+                            ?: "HTTP ${response.code}: $responseBody"
+
+                        if (!fellBackToDocument && activeEndpoint == "sendPhoto" &&
+                            (response.code == 400 || response.code == 413)
+                        ) {
+                            fellBackToDocument = true
+                            activeEndpoint = "sendDocument"
+                            Log.w(TAG, "sendPhoto rejected '${task.fileName}' ($errorMsg); falling back to sendDocument.")
+                            return@use
+                        }
+
+                        return@withContext Result.failure(IOException(errorMsg))
+                    }
+
+                    val json = JSONObject(responseBody)
+                    if (json.optBoolean("ok")) {
+                        val resultObj = json.getJSONObject("result")
+                        val messageId = resultObj.optLong("message_id", 0L)
+                        return@withContext Result.success(messageId)
+                    } else {
+                        val desc = json.optString("description", "Upload failed")
+                        return@withContext Result.failure(IOException(desc))
+                    }
+                }
             }
+            @Suppress("UNREACHABLE_CODE")
+            Result.failure(IOException("Upload failed"))
+        } catch (se: SecurityException) {
+            Log.e(TAG, "Permission lost for ${task.uriString}", se)
+            Result.failure(IOException("Media access expired — please re-pick and upload.", se))
+        } catch (e: Exception) {
+            Log.e(TAG, "uploadMedia failed", e)
+            Result.failure(formatError(e))
+        }
+    }
 
-            // STREAMING ATTRIBUTE: Enable Telegram inline progressive player streaming for video
-            if (endpoint == "sendVideo" && !task.forceDocument) {
-                multipartBuilder.addFormDataPart("supports_streaming", "true")
+    private fun normalizeDesktopUrl(serverUrl: String): String {
+        val raw = serverUrl.trim().trimEnd('/')
+        val withScheme = if (raw.startsWith("http://", true) || raw.startsWith("https://", true)) {
+            raw
+        } else {
+            "http://$raw"
+        }
+        val parsed = Uri.parse(withScheme)
+        return if (
+            parsed.scheme.equals("http", ignoreCase = true) &&
+            parsed.port == -1 &&
+            !parsed.host.isNullOrBlank() &&
+            parsed.path.isNullOrEmpty()
+        ) {
+            "http://${parsed.host}:8080"
+        } else {
+            withScheme.trimEnd('/')
+        }
+    }
+
+    private fun parseDesktopSyncResponse(normalizedBase: String, body: String): DesktopSyncResult {
+        val json = JSONObject(body)
+        val dialogsJson = json.optJSONArray("dialogs")
+        val dialogs = mutableListOf<TelegramDialog>()
+        if (dialogsJson != null) {
+            for (i in 0 until dialogsJson.length()) {
+                val obj = dialogsJson.optJSONObject(i) ?: continue
+                val id = obj.optString("id", "").trim()
+                if (id.isEmpty()) continue
+                dialogs.add(
+                    TelegramDialog(
+                        id = id,
+                        title = obj.optString("title", id).ifBlank { id },
+                        type = obj.optString("type", "group").ifBlank { "group" }
+                    )
+                )
             }
+        }
 
-            multipartBuilder.addFormDataPart(fileParamName, task.fileName, progressBody)
+        val filesJson = json.optJSONArray("completed_files")
+        val completedFiles = mutableListOf<KnownFileSignature>()
+        if (filesJson != null) {
+            for (i in 0 until filesJson.length()) {
+                val obj = filesJson.optJSONObject(i) ?: continue
+                val name = obj.optString("file_name", "").trim()
+                val chat = obj.optString("target_chat", "").trim()
+                if (name.isEmpty() || chat.isEmpty()) continue
+                val origSize = if (obj.isNull("original_file_size")) null else obj.optLong("original_file_size")
+                val msgId = if (obj.isNull("message_id")) null else obj.optLong("message_id")
+                completedFiles.add(
+                    KnownFileSignature(
+                        fileName = name,
+                        fileSize = obj.optLong("file_size", 0L),
+                        originalFileSize = origSize,
+                        targetChat = chat,
+                        telegramMessageId = msgId
+                    )
+                )
+            }
+        }
 
-            val request = Request.Builder()
-                .url("$BASE_URL$botToken/$endpoint")
-                .post(multipartBuilder.build())
+        val migrationsMap = linkedMapOf<String, String>()
+        val migJson = json.optJSONArray("migrations")
+        if (migJson != null) {
+            for (i in 0 until migJson.length()) {
+                val obj = migJson.optJSONObject(i) ?: continue
+                val oldId = obj.optString("old_id", "").trim()
+                val newId = obj.optString("new_id", "").trim()
+                if (oldId.isNotEmpty() && newId.isNotEmpty() && oldId != newId) {
+                    migrationsMap[oldId] = newId
+                }
+            }
+        }
+
+        return DesktopSyncResult(
+            normalizedBaseUrl = normalizedBase,
+            dialogs = dialogs,
+            completedFiles = completedFiles,
+            migrations = migrationsMap
+        )
+    }
+
+    suspend fun discoverDesktopServer(context: Context, timeoutMs: Long = 1800L): String? = withContext(Dispatchers.IO) {
+        withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine { cont ->
+                val nsdManager = context.applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
+                if (nsdManager == null) {
+                    cont.resume(null)
+                    return@suspendCancellableCoroutine
+                }
+
+                val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+                var discoveryListener: NsdManager.DiscoveryListener? = null
+
+                fun stopSafely() {
+                    val listener = discoveryListener ?: return
+                    try {
+                        nsdManager.stopServiceDiscovery(listener)
+                    } catch (_: Exception) {}
+                }
+
+                fun completeWith(url: String?) {
+                    if (finished.compareAndSet(false, true)) {
+                        stopSafely()
+                        if (cont.isActive) cont.resume(url)
+                    }
+                }
+
+                val listener = object : NsdManager.DiscoveryListener {
+                    override fun onDiscoveryStarted(regType: String) {}
+
+                    override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                        if (finished.get()) return
+                        @Suppress("DEPRECATION")
+                        nsdManager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
+                            override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+                                Log.d(TAG, "mDNS resolve failed: $errorCode")
+                            }
+
+                            override fun onServiceResolved(resolved: NsdServiceInfo) {
+                                @Suppress("DEPRECATION")
+                                val addr: InetAddress? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                    resolved.hostAddresses.firstOrNull { it is Inet4Address }
+                                        ?: resolved.hostAddresses.firstOrNull()
+                                        ?: resolved.host
+                                } else {
+                                    resolved.host
+                                }
+                                val rawHost = addr?.hostAddress?.substringBefore('%')?.trim().orEmpty()
+                                val port = resolved.port
+                                if (rawHost.isNotEmpty() && port > 0) {
+                                    val formattedHost = if (rawHost.contains(":") && !rawHost.startsWith("[")) "[$rawHost]" else rawHost
+                                    completeWith("http://$formattedHost:$port")
+                                }
+                            }
+                        })
+                    }
+
+                    override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
+                    override fun onDiscoveryStopped(serviceType: String) {}
+                    override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                        completeWith(null)
+                    }
+
+                    override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+                }
+
+                discoveryListener = listener
+                cont.invokeOnCancellation { stopSafely() }
+
+                try {
+                    nsdManager.discoverServices("_telegramuploader._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
+                } catch (e: Exception) {
+                    Log.d(TAG, "mDNS discovery unavailable: ${e.message}")
+                    completeWith(null)
+                }
+            }
+        }
+    }
+
+    suspend fun syncFromDesktopServer(serverUrl: String): Result<DesktopSyncResult> =
+        syncWithDesktopServer(serverUrl, emptyList())
+
+    suspend fun syncWithDesktopServer(
+        serverUrl: String,
+        localDialogs: List<TelegramDialog> = emptyList()
+    ): Result<DesktopSyncResult> = withContext(Dispatchers.IO) {
+        val raw = serverUrl.trim().trimEnd('/')
+        if (raw.isEmpty()) {
+            return@withContext Result.failure(IOException("Enter your Mac app server address (e.g. http://<mac-ip>:8080)"))
+        }
+        try {
+            val normalizedBase = normalizeDesktopUrl(raw)
+            val syncClient = fastHttpClient.newBuilder()
+                .connectTimeout(3, TimeUnit.SECONDS)
+                .readTimeout(6, TimeUnit.SECONDS)
                 .build()
 
-            val response = httpClient.newCall(request).execute()
-            val responseBody = response.body?.string() ?: ""
-
-            if (!response.isSuccessful) {
-                val errorMsg = try {
-                    JSONObject(responseBody).optString("description", "HTTP ${response.code}")
-                } catch (_: Exception) {
-                    "HTTP ${response.code}: $responseBody"
+            val request = if (localDialogs.isEmpty()) {
+                Request.Builder()
+                    .url("$normalizedBase/api/mobile/sync")
+                    .get()
+                    .build()
+            } else {
+                val arr = JSONArray()
+                localDialogs.forEach { d ->
+                    arr.put(
+                        JSONObject().apply {
+                            put("id", d.id)
+                            put("title", d.title)
+                            put("type", d.type)
+                        }
+                    )
                 }
-                return@withContext Result.failure(IOException(errorMsg))
+                val payload = JSONObject().put("dialogs", arr).toString()
+                val body = payload.toRequestBody("application/json; charset=utf-8".toMediaType())
+                Request.Builder()
+                    .url("$normalizedBase/api/dialogs/sync")
+                    .post(body)
+                    .build()
             }
 
-            val json = JSONObject(responseBody)
-            if (json.optBoolean("ok")) {
-                val resultObj = json.getJSONObject("result")
-                val messageId = resultObj.optLong("message_id", 0L)
-                Result.success(messageId)
-            } else {
-                val desc = json.optString("description", "Upload failed")
-                Result.failure(IOException(desc))
+            syncClient.newCall(request).execute().use { response ->
+                val body = response.body?.string() ?: ""
+                if (!response.isSuccessful) {
+                    return@withContext Result.failure(IOException("Mac sync failed: HTTP ${response.code}"))
+                }
+                Result.success(parseDesktopSyncResponse(normalizedBase, body))
             }
         } catch (e: Exception) {
-            Result.failure(e)
+            Log.e(TAG, "syncWithDesktopServer failed for $raw", e)
+            Result.failure(formatError(e))
+        }
+    }
+
+    private fun normalizeSyncTsMs(raw: Any?): Long {
+        if (raw == null || raw === JSONObject.NULL) return 0L
+        val num = when (raw) {
+            is Number -> raw.toDouble()
+            is String -> raw.trim().toDoubleOrNull() ?: 0.0
+            else -> 0.0
+        }
+        if (num <= 0.0) return 0L
+        return if (num < 1_000_000_000_000.0) kotlin.math.round(num * 1000.0).toLong() else kotlin.math.round(num).toLong()
+    }
+
+    private fun resolveMigrationTarget(rawId: String, migMap: Map<String, String>): String {
+        var cur = rawId.trim()
+        val seen = mutableSetOf<String>()
+        while (cur in migMap && seen.add(cur)) {
+            cur = migMap[cur] ?: break
+        }
+        return cur
+    }
+
+    private fun parseCloudSnapshotFromJson(json: JSONObject): CloudSyncSnapshot {
+        val dialogs = mutableListOf<CloudDialogRecord>()
+        val dArr = json.optJSONArray("dialogs")
+        if (dArr != null) {
+            for (i in 0 until dArr.length()) {
+                val obj = dArr.optJSONObject(i) ?: continue
+                val id = obj.optString("id", "").trim()
+                if (id.isEmpty()) continue
+                dialogs.add(
+                    CloudDialogRecord(
+                        id = id,
+                        title = obj.optString("title", id).trim().ifEmpty { id },
+                        type = obj.optString("type", "group").trim().ifEmpty { "group" },
+                        updatedAt = normalizeSyncTsMs(obj.opt("updated_at")),
+                        username = obj.optString("username", "").trim().takeIf { it.isNotEmpty() && it != "null" }
+                    )
+                )
+            }
+        }
+
+        val hidden = mutableListOf<CloudHiddenRecord>()
+        val hArr = json.optJSONArray("hidden_dialogs")
+        if (hArr != null) {
+            for (i in 0 until hArr.length()) {
+                val obj = hArr.optJSONObject(i) ?: continue
+                val id = obj.optString("id", "").trim()
+                if (id.isEmpty()) continue
+                hidden.add(CloudHiddenRecord(id = id, updatedAt = normalizeSyncTsMs(obj.opt("updated_at"))))
+            }
+        }
+
+        val migrations = mutableListOf<CloudMigrationRecord>()
+        val mArr = json.optJSONArray("migrations")
+        if (mArr != null) {
+            for (i in 0 until mArr.length()) {
+                val obj = mArr.optJSONObject(i) ?: continue
+                val oldId = obj.optString("old_id", "").trim()
+                val newId = obj.optString("new_id", "").trim()
+                if (oldId.isEmpty() || newId.isEmpty() || oldId == newId) continue
+                migrations.add(
+                    CloudMigrationRecord(
+                        oldId = oldId,
+                        newId = newId,
+                        title = obj.optString("title", newId).trim().ifEmpty { newId },
+                        updatedAt = normalizeSyncTsMs(obj.opt("updated_at"))
+                    )
+                )
+            }
+        }
+
+        val files = mutableListOf<CloudCompletedFileRecord>()
+        val fArr = json.optJSONArray("completed_files")
+        if (fArr != null) {
+            for (i in 0 until fArr.length()) {
+                val obj = fArr.optJSONObject(i) ?: continue
+                val fname = obj.optString("file_name", "").trim()
+                val chat = obj.optString("target_chat", "").trim()
+                if (fname.isEmpty() || chat.isEmpty()) continue
+                val orig = if (obj.isNull("original_file_size")) null else obj.optLong("original_file_size")
+                val msgId = if (obj.isNull("message_id")) null else obj.optLong("message_id")
+                val compAt = obj.optString("completed_at", "").trim().takeIf { it.isNotEmpty() && it != "null" }
+                files.add(
+                    CloudCompletedFileRecord(
+                        fileName = fname,
+                        fileSize = obj.optLong("file_size", 0L),
+                        originalFileSize = orig,
+                        targetChat = chat,
+                        messageId = msgId,
+                        completedAt = compAt
+                    )
+                )
+            }
+        }
+
+        return CloudSyncSnapshot(dialogs, hidden, migrations, files)
+    }
+
+    private fun canonicalCloudSignature(snap: CloudSyncSnapshot?): String {
+        if (snap == null) return ""
+        val dPart = snap.dialogs
+            .map { "${it.id}|${it.title}|${it.username.orEmpty()}|${it.type}" }
+            .sorted()
+            .joinToString(";")
+        val hPart = snap.hiddenDialogs
+            .map { it.id }
+            .sorted()
+            .joinToString(";")
+        val mPart = snap.migrations
+            .map { "${it.oldId}->${it.newId}" }
+            .sorted()
+            .joinToString(";")
+        val fPart = snap.completedFiles
+            .map { "${it.targetChat}|${it.fileName.lowercase()}|${it.fileSize}|${it.originalFileSize ?: -1}|${it.messageId ?: -1}" }
+            .sorted()
+            .joinToString(";")
+        return "$dPart##$hPart##$mPart##$fPart"
+    }
+
+    private fun mergeCloudSnapshots(
+        local: CloudSyncSnapshot,
+        remote: CloudSyncSnapshot?
+    ): Pair<CloudSyncSnapshot, Boolean> {
+        val remoteMissing = remote == null
+        val sources = listOfNotNull(remote, local)
+
+        val migRecords = linkedMapOf<String, CloudMigrationRecord>()
+        for (src in sources) {
+            for (m in src.migrations) {
+                val oldId = m.oldId.trim()
+                val newId = m.newId.trim()
+                if (oldId.isEmpty() || newId.isEmpty() || oldId == newId) continue
+                val prev = migRecords[oldId]
+                if (prev == null || m.updatedAt > prev.updatedAt) {
+                    val bestTitle = if (m.title != newId || prev == null) m.title else prev.title
+                    migRecords[oldId] = m.copy(oldId = oldId, newId = newId, title = bestTitle)
+                } else if (prev.title == newId && m.title != newId) {
+                    migRecords[oldId] = prev.copy(title = m.title)
+                }
+            }
+        }
+        var migMap = migRecords.mapValues { it.value.newId }
+        for ((k, rec) in migRecords.entries.toList()) {
+            migRecords[k] = rec.copy(newId = resolveMigrationTarget(rec.newId, migMap))
+        }
+        migMap = migRecords.mapValues { it.value.newId }
+
+        val activeById = linkedMapOf<String, CloudDialogRecord>()
+        val hiddenById = linkedMapOf<String, CloudHiddenRecord>()
+
+        for (src in sources) {
+            for (d in src.dialogs) {
+                val rawId = d.id.trim()
+                if (rawId.isEmpty()) continue
+                val cid = resolveMigrationTarget(rawId, migMap)
+                val title = d.title.trim().ifEmpty { cid }
+                val prev = activeById[cid]
+                if (prev == null) {
+                    activeById[cid] = d.copy(id = cid, title = title)
+                } else if (d.updatedAt > prev.updatedAt) {
+                    val bestTitle = if (title != cid || prev.title == cid) title else prev.title
+                    activeById[cid] = d.copy(
+                        id = cid,
+                        title = bestTitle,
+                        username = d.username ?: prev.username,
+                        type = d.type.ifBlank { prev.type }
+                    )
+                } else {
+                    val fixedTitle = if (prev.title == cid && title != cid) title else prev.title
+                    val fixedUser = prev.username ?: d.username
+                    if (fixedTitle != prev.title || fixedUser != prev.username) {
+                        activeById[cid] = prev.copy(title = fixedTitle, username = fixedUser)
+                    }
+                }
+            }
+
+            for (h in src.hiddenDialogs) {
+                val rawId = h.id.trim()
+                if (rawId.isEmpty()) continue
+                val cid = resolveMigrationTarget(rawId, migMap)
+                val prev = hiddenById[cid]
+                if (prev == null || h.updatedAt > prev.updatedAt) {
+                    hiddenById[cid] = h.copy(id = cid)
+                }
+            }
+        }
+
+        val mergedDialogs = mutableListOf<CloudDialogRecord>()
+        val mergedHidden = mutableListOf<CloudHiddenRecord>()
+        val allIds = (activeById.keys + hiddenById.keys).sorted()
+        for (cid in allIds) {
+            val hRec = hiddenById[cid]
+            val aRec = activeById[cid]
+            if (hRec != null && (aRec == null || hRec.updatedAt >= aRec.updatedAt)) {
+                mergedHidden.add(hRec)
+            } else if (aRec != null) {
+                mergedDialogs.add(aRec)
+            }
+        }
+
+        val filesByKey = linkedMapOf<Triple<String, String, Long>, CloudCompletedFileRecord>()
+        for (src in sources) {
+            for (f in src.completedFiles) {
+                val fname = f.fileName.trim()
+                val rawChat = f.targetChat.trim()
+                if (fname.isEmpty() || rawChat.isEmpty()) continue
+                val chat = resolveMigrationTarget(rawChat, migMap)
+                val key = Triple(chat, fname.lowercase(), f.fileSize)
+                val prev = filesByKey[key]
+                if (prev == null) {
+                    filesByKey[key] = f.copy(fileName = fname, targetChat = chat)
+                } else {
+                    val bestComp = when {
+                        f.completedAt != null && (prev.completedAt == null || f.completedAt > prev.completedAt) -> f.completedAt
+                        else -> prev.completedAt
+                    }
+                    filesByKey[key] = prev.copy(
+                        originalFileSize = prev.originalFileSize ?: f.originalFileSize,
+                        messageId = prev.messageId ?: f.messageId,
+                        completedAt = bestComp
+                    )
+                }
+            }
+        }
+
+        val merged = CloudSyncSnapshot(
+            dialogs = mergedDialogs.sortedWith(compareByDescending<CloudDialogRecord> { it.updatedAt }.thenBy { it.id }),
+            hiddenDialogs = mergedHidden.sortedBy { it.id },
+            migrations = migRecords.values.sortedBy { it.oldId },
+            completedFiles = filesByKey.values.sortedWith(
+                compareByDescending<CloudCompletedFileRecord> { it.completedAt ?: "" }
+                    .thenByDescending { it.targetChat }
+                    .thenBy { it.fileName.lowercase() }
+            )
+        )
+        val needsUpload = remoteMissing || (canonicalCloudSignature(merged) != canonicalCloudSignature(remote))
+        return merged to needsUpload
+    }
+
+    private fun serializeCloudSnapshotGzip(snapshot: CloudSyncSnapshot): ByteArray {
+        val root = JSONObject().apply {
+            put("version", 1)
+            put("updated_at", System.currentTimeMillis())
+            put("dialogs", JSONArray().apply {
+                snapshot.dialogs.forEach { d ->
+                    put(JSONObject().apply {
+                        put("id", d.id)
+                        put("title", d.title)
+                        if (d.username != null) put("username", d.username) else put("username", JSONObject.NULL)
+                        put("type", d.type)
+                        put("updated_at", d.updatedAt)
+                    })
+                }
+            })
+            put("hidden_dialogs", JSONArray().apply {
+                snapshot.hiddenDialogs.forEach { h ->
+                    put(JSONObject().apply {
+                        put("id", h.id)
+                        put("updated_at", h.updatedAt)
+                    })
+                }
+            })
+            put("migrations", JSONArray().apply {
+                snapshot.migrations.forEach { m ->
+                    put(JSONObject().apply {
+                        put("old_id", m.oldId)
+                        put("new_id", m.newId)
+                        put("title", m.title)
+                        put("updated_at", m.updatedAt)
+                    })
+                }
+            })
+            put("completed_files", JSONArray().apply {
+                snapshot.completedFiles.forEach { f ->
+                    put(JSONObject().apply {
+                        put("file_name", f.fileName)
+                        put("file_size", f.fileSize)
+                        if (f.originalFileSize != null) put("original_file_size", f.originalFileSize) else put("original_file_size", JSONObject.NULL)
+                        put("target_chat", f.targetChat)
+                        if (f.messageId != null) put("message_id", f.messageId) else put("message_id", JSONObject.NULL)
+                        if (f.completedAt != null) put("completed_at", f.completedAt) else put("completed_at", JSONObject.NULL)
+                    })
+                }
+            })
+        }
+        val baos = ByteArrayOutputStream()
+        GZIPOutputStream(baos).use { gz ->
+            gz.write(root.toString().toByteArray(Charsets.UTF_8))
+        }
+        return baos.toByteArray()
+    }
+
+    suspend fun syncWithTelegramCloud(
+        botToken: String,
+        channelId: String,
+        dbHelper: AppDatabaseHelper
+    ): Result<CloudSyncResult> = cloudSyncMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val cleanToken = botToken.trim()
+            val target = channelId.trim()
+            if (cleanToken.isEmpty()) {
+                return@withContext Result.failure(IOException("Connect your Bot Token first."))
+            }
+            if (target.isEmpty()) {
+                return@withContext Result.failure(IOException("Enter your Private Sync Channel/Group ID first."))
+            }
+            try {
+                fun fetchGetChat(cid: String): JSONObject {
+                    val encoded = URLEncoder.encode(cid, "UTF-8")
+                    val req = Request.Builder()
+                        .url("${BASE_URL}$cleanToken/getChat?chat_id=$encoded")
+                        .get()
+                        .build()
+                    cloudHttpClient.newCall(req).execute().use { resp ->
+                        val body = resp.body?.string() ?: "{}"
+                        return JSONObject(body)
+                    }
+                }
+
+                var chatJson = fetchGetChat(target)
+                if (!chatJson.optBoolean("ok", false)) {
+                    val migId = chatJson.optJSONObject("parameters")?.optLong("migrate_to_chat_id", 0L) ?: 0L
+                    if (migId != 0L) {
+                        chatJson = fetchGetChat(migId.toString())
+                    }
+                }
+                if (!chatJson.optBoolean("ok", false)) {
+                    val desc = chatJson.optString("description", "Could not access Sync Channel '$target'")
+                    return@withContext Result.failure(IOException("Cloud sync error: $desc"))
+                }
+
+                val chatObj = chatJson.optJSONObject("result") ?: JSONObject()
+                val resolvedChatId = chatObj.opt("id")?.toString()?.takeIf { it.isNotBlank() } ?: target
+                val channelTitle = chatObj.optString("title", "").ifBlank {
+                    chatObj.optString("username", "").ifBlank { resolvedChatId }
+                }
+
+                var remoteSnapshot: CloudSyncSnapshot? = null
+                val pinnedDoc = chatObj.optJSONObject("pinned_message")?.optJSONObject("document")
+                val docName = pinnedDoc?.optString("file_name", "")?.trim().orEmpty()
+                val docFileId = pinnedDoc?.optString("file_id", "")?.trim().orEmpty()
+                if (docFileId.isNotEmpty() && (docName.startsWith("telegram_uploader_sync") || docName.endsWith(".json.gz"))) {
+                    val gfReq = Request.Builder()
+                        .url("${BASE_URL}$cleanToken/getFile?file_id=${URLEncoder.encode(docFileId, "UTF-8")}")
+                        .get()
+                        .build()
+                    val filePath = cloudHttpClient.newCall(gfReq).execute().use { gfResp ->
+                        val gfJson = JSONObject(gfResp.body?.string() ?: "{}")
+                        if (!gfJson.optBoolean("ok", false)) {
+                            throw IOException(gfJson.optString("description", "Failed to read pinned sync file metadata"))
+                        }
+                        gfJson.optJSONObject("result")?.optString("file_path", "")?.trim().orEmpty()
+                    }
+                    if (filePath.isEmpty()) {
+                        throw IOException("Telegram did not return a file_path for pinned sync file")
+                    }
+                    val dlReq = Request.Builder()
+                        .url("https://api.telegram.org/file/bot$cleanToken/$filePath")
+                        .get()
+                        .build()
+                    val dlBytes = cloudHttpClient.newCall(dlReq).execute().use { dlResp ->
+                        if (!dlResp.isSuccessful) {
+                            throw IOException("Failed to download pinned sync file: HTTP ${dlResp.code}")
+                        }
+                        dlResp.body?.bytes() ?: throw IOException("Empty pinned sync file")
+                    }
+                    val rawJson = GZIPInputStream(ByteArrayInputStream(dlBytes)).use { gz ->
+                        gz.readBytes().toString(Charsets.UTF_8)
+                    }
+                    remoteSnapshot = parseCloudSnapshotFromJson(JSONObject(rawJson))
+                }
+
+                val localSnapshot = dbHelper.getCloudSyncSnapshot()
+                val (merged, needsUpload) = mergeCloudSnapshots(localSnapshot, remoteSnapshot)
+                dbHelper.applyCloudSyncSnapshot(merged)
+
+                var uploaded = false
+                if (needsUpload) {
+                    val gzBytes = serializeCloudSnapshotGzip(merged)
+                    val sendBody = MultipartBody.Builder()
+                        .setType(MultipartBody.FORM)
+                        .addFormDataPart("chat_id", resolvedChatId)
+                        .addFormDataPart("disable_notification", "true")
+                        .addFormDataPart("caption", "Telegram Uploader Cloud Sync Index (auto-managed)")
+                        .addFormDataPart(
+                            "document",
+                            "telegram_uploader_sync.json.gz",
+                            gzBytes.toRequestBody("application/gzip".toMediaType())
+                        )
+                        .build()
+                    val sendReq = Request.Builder()
+                        .url("${BASE_URL}$cleanToken/sendDocument")
+                        .post(sendBody)
+                        .build()
+                    val sentMsgId = cloudHttpClient.newCall(sendReq).execute().use { sendResp ->
+                        val sJson = JSONObject(sendResp.body?.string() ?: "{}")
+                        if (!sJson.optBoolean("ok", false)) {
+                            throw IOException(sJson.optString("description", "Failed to post sync index: HTTP ${sendResp.code}"))
+                        }
+                        sJson.optJSONObject("result")?.optLong("message_id", 0L) ?: 0L
+                    }
+                    if (sentMsgId <= 0L) {
+                        throw IOException("Telegram did not return message_id for posted sync file")
+                    }
+                    val pinPayload = JSONObject()
+                        .put("chat_id", resolvedChatId)
+                        .put("message_id", sentMsgId)
+                        .put("disable_notification", true)
+                        .toString()
+                    val pinReq = Request.Builder()
+                        .url("${BASE_URL}$cleanToken/pinChatMessage")
+                        .post(pinPayload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        .build()
+                    cloudHttpClient.newCall(pinReq).execute().use { pinResp ->
+                        val pJson = JSONObject(pinResp.body?.string() ?: "{}")
+                        if (!pJson.optBoolean("ok", false)) {
+                            throw IOException(
+                                "Uploaded sync index, but pinning failed (grant Bot Pin Messages admin permission): " +
+                                    pJson.optString("description", "HTTP ${pinResp.code}")
+                            )
+                        }
+                    }
+                    uploaded = true
+                }
+
+                val actionText = if (uploaded) "Cloud synced & pinned" else "Cloud already up to date"
+                Result.success(
+                    CloudSyncResult(
+                        channelId = resolvedChatId,
+                        channelTitle = channelTitle,
+                        uploaded = uploaded,
+                        dialogsCount = merged.dialogs.size,
+                        hiddenCount = merged.hiddenDialogs.size,
+                        migrationsCount = merged.migrations.size,
+                        completedFilesCount = merged.completedFiles.size,
+                        message = "$actionText: ${merged.dialogs.size} group(s), ${merged.completedFiles.size} file record(s)"
+                    )
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "syncWithTelegramCloud failed for $target", e)
+                Result.failure(formatError(e))
+            }
         }
     }
 }

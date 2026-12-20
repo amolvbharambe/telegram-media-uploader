@@ -1,14 +1,16 @@
 import os
+import sys
 import shutil
 import asyncio
 import logging
+import subprocess
 from pathlib import Path
 from contextlib import asynccontextmanager
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 
 from fastapi import (
     FastAPI, UploadFile, File, Form, HTTPException,
-    WebSocket, WebSocketDisconnect, Query, BackgroundTasks
+    WebSocket, WebSocketDisconnect, Query, BackgroundTasks, Request
 )
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
@@ -16,12 +18,30 @@ from pydantic import BaseModel
 from telethon import helpers
 
 from .config import UPLOADS_DIR, THUMBS_DIR, load_config, save_config, BASE_DIR
-from . import db
+from . import db, reports
+from .rate_limiter import rate_limiter
 from .telegram_client import telegram_manager
 from .queue_manager import queue_manager
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("api")
+
+def _start_mdns_advertisement(port: int) -> Optional[subprocess.Popen]:
+    """Advertises this desktop server via macOS Bonjour (_telegramuploader._tcp) for zero-config mobile sync."""
+    if sys.platform != "darwin" or os.getenv("TELEGRAM_UPLOADER_DISABLE_MDNS") == "1" or "unittest" in sys.modules:
+        return None
+    dns_sd = shutil.which("dns-sd") or ("/usr/bin/dns-sd" if os.path.exists("/usr/bin/dns-sd") else None)
+    if not dns_sd:
+        return None
+    try:
+        return subprocess.Popen(
+            [dns_sd, "-R", "Telegram Uploader", "_telegramuploader._tcp", "local", str(port)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception as e:
+        logger.debug(f"Could not start mDNS advertisement: {e}")
+        return None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -32,9 +52,21 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Initial Telegram connection failed: {e}")
     await queue_manager.start()
+    cfg = load_config()
+    mdns_proc = _start_mdns_advertisement(int(cfg.get("port", 8080)))
     yield
     # Shutdown
+    if mdns_proc:
+        try:
+            mdns_proc.terminate()
+            mdns_proc.wait(timeout=2)
+        except Exception:
+            try:
+                mdns_proc.kill()
+            except Exception:
+                pass
     await queue_manager.stop()
+    await db.checkpoint_db()
     if telegram_manager.client:
         try:
             await telegram_manager.client.disconnect()
@@ -42,6 +74,14 @@ async def lifespan(app: FastAPI):
             pass
 
 app = FastAPI(title="Telegram Resumable Media Uploader", lifespan=lifespan)
+
+@app.middleware("http")
+async def _no_cache_static_assets(request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+    return response
 
 # Static files directory
 STATIC_DIR = Path(__file__).parent / "static"
@@ -80,6 +120,8 @@ class PhoneVerifyCodeRequest(BaseModel):
     code: str
     password: Optional[str] = None
 
+import re
+
 class LocalFileUploadRequest(BaseModel):
     file_path: str
     target_chat: str
@@ -89,18 +131,47 @@ class LocalFileUploadRequest(BaseModel):
     force_document: bool = False
     recursive: bool = False
     skip_duplicates: bool = False
+    auto_split: Optional[bool] = None
+    split_size_mb: Optional[int] = None
+    split_mode: str = "auto"
+    sort_order: str = "selected"
 
 class ScanFolderRequest(BaseModel):
     folder_path: str
     recursive: bool = False
+    sort_order: str = "selected"
 
 class SettingsUpdateRequest(BaseModel):
     chunk_size_kb: Optional[int] = None
     max_concurrent_chunks: Optional[int] = None
+    parallel_mtproto_sockets: Optional[int] = None
+    max_simultaneous_files: Optional[int] = None
+    speed_limit_mbps: Optional[float] = None
+    strict_delivery_order: Optional[bool] = None
+    include_filename_in_caption: Optional[bool] = None
+    default_target_chat: Optional[str] = None
+    default_chat_title: Optional[str] = None
     max_retries: Optional[int] = None
     retry_base_delay: Optional[float] = None
     retry_max_delay: Optional[float] = None
     auto_delete_local_on_finish: Optional[bool] = None
+    auto_clear_task_cache: Optional[bool] = None
+    auto_split_large_files: Optional[bool] = None
+    split_size_mb: Optional[int] = None
+    sync_channel_id: Optional[str] = None
+
+class CloudSyncRequest(BaseModel):
+    sync_channel_id: Optional[str] = None
+
+class QosUpdateRequest(BaseModel):
+    speed_limit_mbps: float = 0.0
+
+class DestinationPrefRequest(BaseModel):
+    target_chat: str = ""
+    chat_title: str = ""
+
+class ReportExportRequest(BaseModel):
+    session_id: Optional[str] = None
 
 class CheckDuplicatesRequest(BaseModel):
     target_chat: str
@@ -118,6 +189,109 @@ class UpgradeStreamableRequest(BaseModel):
 
 class ClearCacheRequest(BaseModel):
     include_thumbs: bool = True
+
+class AddDialogRequest(BaseModel):
+    target_chat: str
+    title: Optional[str] = None
+
+class DialogSyncItem(BaseModel):
+    id: str
+    title: Optional[str] = None
+    username: Optional[str] = None
+    type: Optional[str] = "group"
+
+class SyncDialogsRequest(BaseModel):
+    dialogs: List[DialogSyncItem] = []
+
+_FASTSTART_VIDEO_EXTS = (".mp4", ".mov", ".m4v")
+
+def _is_faststart_size_equivalent(file_name: str, size_a: int, size_b: int) -> bool:
+    """Checks if two same-named video files differ only by faststart header/moov remuxing (<=2% or <=512KB)."""
+    if size_a <= 0 or size_b <= 0:
+        return False
+    if size_a == size_b:
+        return True
+    if not file_name.strip().lower().endswith(_FASTSTART_VIDEO_EXTS):
+        return False
+    tolerance = max(512 * 1024, int(max(size_a, size_b) * 0.02))
+    return abs(size_a - size_b) <= tolerance
+
+def _classify_file_against_known(fname: str, fsize: int, known_files: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Shared duplicate classifier matching exact size, original pre-faststart size, and faststart variance."""
+    norm_name = fname.strip().lower()
+
+    # 1. Exact byte match against stored file_size or pre-faststart original_file_size
+    exact_match = next(
+        (
+            k for k in known_files
+            if k["file_name"].strip().lower() == norm_name
+            and (
+                int(k.get("file_size") or 0) == fsize
+                or (int(k.get("original_file_size") or 0) > 0 and int(k.get("original_file_size") or 0) == fsize)
+            )
+        ),
+        None,
+    )
+    if exact_match:
+        return {
+            "status": "exact_duplicate",
+            "matched_with": exact_match,
+            "reason": f"Already in group (Message #{exact_match.get('message_id') or 'DB'})",
+        }
+
+    # 2. Faststart container-remux match (e.g. .MOV/.MP4 uploaded earlier via browser faststart)
+    faststart_match = next(
+        (
+            k for k in known_files
+            if k["file_name"].strip().lower() == norm_name
+            and _is_faststart_size_equivalent(norm_name, fsize, int(k.get("file_size") or 0))
+        ),
+        None,
+    )
+    if faststart_match:
+        return {
+            "status": "exact_duplicate",
+            "matched_with": faststart_match,
+            "reason": f"Already in group (Message #{faststart_match.get('message_id') or 'DB'}, faststart-matched)",
+        }
+
+    # 3. Same filename with substantially different size
+    name_match = next(
+        (k for k in known_files if k["file_name"].strip().lower() == norm_name),
+        None,
+    )
+    if name_match:
+        return {
+            "status": "same_name_diff_size",
+            "matched_with": name_match,
+            "reason": f"Same filename exists in Message #{name_match.get('message_id') or 'DB'}, but size differs",
+        }
+
+    # 4. Same exact byte size (>100KB) under a different filename
+    size_match = next(
+        (
+            k for k in known_files
+            if fsize > 1024 * 100
+            and (
+                int(k.get("file_size") or 0) == fsize
+                or (int(k.get("original_file_size") or 0) > 0 and int(k.get("original_file_size") or 0) == fsize)
+            )
+            and k["file_name"].strip().lower() != norm_name
+        ),
+        None,
+    )
+    if size_match:
+        return {
+            "status": "same_size_diff_name",
+            "matched_with": size_match,
+            "reason": f"Same file size as '{size_match['file_name']}' in Message #{size_match.get('message_id') or 'DB'}",
+        }
+
+    return {
+        "status": "unique",
+        "matched_with": None,
+        "reason": "New file, not found in group",
+    }
 
 def _scan_cache_directory(directory: Path, protected_paths: set) -> Dict[str, Any]:
     """Scans a staging/cache directory separating safe-to-delete vs protected active files."""
@@ -159,6 +333,21 @@ def _scan_cache_directory(directory: Path, protected_paths: set) -> Dict[str, An
         "protected_bytes": protected_bytes,
     }
 
+def _load_creator_profile() -> Dict[str, str]:
+    """Loads developer attribution from ~/.gemini/config/releaseguard_profile.json safely."""
+    import json
+    profile_path = Path.home() / ".gemini" / "config" / "releaseguard_profile.json"
+    fallback = {"display_name": "Amol Vasant Bharambe", "handle": "amolvbharambe"}
+    try:
+        if profile_path.exists():
+            data = json.loads(profile_path.read_text(encoding="utf-8"))
+            name = str(data.get("displayName") or fallback["display_name"]).strip()
+            handle = str(data.get("handle") or fallback["handle"]).strip()
+            return {"display_name": name, "handle": handle}
+    except Exception:
+        pass
+    return fallback
+
 # Routes
 @app.get("/api/status")
 async def get_status():
@@ -168,20 +357,144 @@ async def get_status():
     return {
         "auth": auth_status,
         "stats": stats,
+        "queue_paused": queue_manager.is_queue_paused,
+        "app_version": "1.7.0",
+        "app_build": 7,
+        "creator": _load_creator_profile(),
         "config": {
             "api_id": bool(cfg.get("api_id")),
             "auth_mode": cfg.get("auth_mode", "bot"),
             "chunk_size_kb": cfg.get("chunk_size_kb", 512),
-            "max_concurrent_chunks": cfg.get("max_concurrent_chunks", 3),
+            "max_concurrent_chunks": cfg.get("max_concurrent_chunks", 4),
+            "parallel_mtproto_sockets": max(1, min(4, int(cfg.get("parallel_mtproto_sockets", 3)))),
+            "max_simultaneous_files": max(1, min(4, int(cfg.get("max_simultaneous_files", 1)))),
+            "speed_limit_mbps": rate_limiter.get_limit_mbps() if rate_limiter.get_limit_mbps() > 0 else float(cfg.get("speed_limit_mbps", 0.0)),
+            "strict_delivery_order": bool(cfg.get("strict_delivery_order", True)),
+            "include_filename_in_caption": bool(cfg.get("include_filename_in_caption", True)),
+            "default_target_chat": cfg.get("default_target_chat", ""),
+            "default_chat_title": cfg.get("default_chat_title", ""),
             "max_retries": cfg.get("max_retries", 10),
-            "auto_delete_local_on_finish": cfg.get("auto_delete_local_on_finish", False)
+            "queue_paused": queue_manager.is_queue_paused,
+            "auto_delete_local_on_finish": cfg.get("auto_delete_local_on_finish", False),
+            "auto_clear_task_cache": bool(cfg.get("auto_clear_task_cache", True)),
+            "auto_split_large_files": cfg.get("auto_split_large_files", True),
+            "split_size_mb": int(cfg.get("split_size_mb", 1900)),
+            "sync_channel_id": cfg.get("sync_channel_id", "")
         }
     }
 
+async def _maybe_auto_cloud_sync(background: bool = False) -> Optional[Dict[str, Any]]:
+    cfg = load_config()
+    if not (cfg.get("sync_channel_id") or "").strip() or not (cfg.get("bot_token") or "").strip():
+        return None
+    async def _run():
+        try:
+            return await telegram_manager.sync_with_cloud()
+        except Exception as e:
+            logger.debug(f"Auto cloud sync skipped: {e}")
+            return None
+    if background:
+        asyncio.create_task(_run())
+        return None
+    return await _run()
+
 @app.get("/api/dialogs")
-async def get_dialogs(limit: int = 100):
-    dialogs = await telegram_manager.get_dialogs(limit=limit)
+async def get_dialogs(limit: int = 100, target_chat: str = ""):
+    dialogs = await telegram_manager.get_dialogs(limit=limit, target_chat=target_chat or None)
+    cloud_res = await _maybe_auto_cloud_sync(background=False)
+    if cloud_res and cloud_res.get("success"):
+        hidden_ids = await db.get_hidden_dialog_ids()
+        by_id = {str(d["id"]): d for d in dialogs if str(d["id"]) not in hidden_ids}
+        for cd in cloud_res.get("dialogs") or []:
+            cid = str(cd.get("id") or "")
+            if cid and cid not in hidden_ids and cid not in by_id:
+                by_id[cid] = {
+                    "id": cid,
+                    "title": cd.get("title") or cid,
+                    "username": cd.get("username"),
+                    "type": cd.get("type") or "group",
+                    "unread_count": 0,
+                }
+        dialogs = list(by_id.values())
     return {"dialogs": dialogs}
+
+@app.post("/api/dialogs/add")
+async def add_dialog(req: AddDialogRequest):
+    try:
+        dialog = await telegram_manager.add_dialog(req.target_chat, custom_title=req.title)
+        await _maybe_auto_cloud_sync(background=True)
+        dialogs = await telegram_manager.get_dialogs()
+        return {"success": True, "dialog": dialog, "dialogs": dialogs}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Failed to add dialog '{req.target_chat}': {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.delete("/api/dialogs/{dialog_id}")
+async def remove_dialog(dialog_id: str):
+    await db.hide_known_dialog(dialog_id)
+    await _maybe_auto_cloud_sync(background=True)
+    dialogs = await telegram_manager.get_dialogs()
+    return {"success": True, "removed_id": dialog_id, "dialogs": dialogs}
+
+@app.post("/api/cloud-sync")
+async def cloud_sync(req: Optional[CloudSyncRequest] = None):
+    """Bidirectionally syncs dialogs, hidden chats, migrations, and completed uploads via a private Telegram channel."""
+    try:
+        channel_arg = None
+        if req and req.sync_channel_id is not None:
+            clean_id = req.sync_channel_id.strip()
+            save_config({"sync_channel_id": clean_id})
+            channel_arg = clean_id
+        result = await telegram_manager.sync_with_cloud(channel_arg)
+        return result
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Cloud sync failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/mobile/sync")
+async def mobile_sync():
+    """Exports active dialogs, migration mappings, and completed file signatures so mobile stays in sync."""
+    dialogs = await telegram_manager.get_dialogs()
+    signatures = await db.get_completed_signatures_for_sync()
+    migrations = await db.get_dialog_migrations()
+    return {
+        "dialogs": dialogs,
+        "completed_files": signatures,
+        "migrations": migrations,
+    }
+
+@app.post("/api/dialogs/sync")
+async def sync_dialogs(req: SyncDialogsRequest):
+    """Merges dialogs discovered on mobile with Mac's DB (respecting hidden IDs) and returns full sync payload."""
+    hidden_ids = await db.get_hidden_dialog_ids()
+    existing = {str(d["id"]) for d in await db.get_known_dialogs()}
+    migrations = await db.get_dialog_migrations()
+    migrated_old = {str(m["old_id"]) for m in migrations}
+    for item in req.dialogs:
+        cid = str(item.id or "").strip()
+        if not cid or cid in hidden_ids or cid in migrated_old:
+            continue
+        title = (item.title or cid).strip() or cid
+        if cid not in existing or title != cid:
+            await db.save_known_dialog(
+                cid,
+                title,
+                item.username,
+                item.type or "group",
+                unhide=False,
+            )
+    dialogs = await telegram_manager.get_dialogs()
+    signatures = await db.get_completed_signatures_for_sync()
+    return {
+        "success": True,
+        "dialogs": dialogs,
+        "completed_files": signatures,
+        "migrations": migrations,
+    }
 
 @app.post("/api/check-duplicates")
 async def check_duplicates(req: CheckDuplicatesRequest):
@@ -233,40 +546,60 @@ async def check_duplicates(req: CheckDuplicatesRequest):
     for dbi in db_items:
         fname = dbi.get("file_name") or ""
         fsize = int(dbi.get("file_size") or 0)
+        orig_size = int(dbi.get("original_file_size") or 0)
         norm_name = fname.strip().lower()
         key = (norm_name, fsize)
-        if key not in seen_keys:
+        orig_key = (norm_name, orig_size) if orig_size > 0 else key
+        if key not in seen_keys and orig_key not in seen_keys:
             seen_keys.add(key)
+            if orig_size > 0:
+                seen_keys.add(orig_key)
             known_files.append({
                 "source": "local_database",
                 "message_id": dbi.get("message_id"),
                 "file_name": fname,
                 "file_size": fsize,
+                "original_file_size": orig_size,
                 "media_type": "document",
                 "date": dbi.get("completed_at")
             })
 
-    # 4. Check for internal duplicates already inside the group
+    # 4. Check for internal duplicates already inside the group (matching exact or faststart-equivalent sizes)
     internal_duplicates = []
-    name_size_groups = {}
+    grouped_items: Dict[str, List[List[Dict[str, Any]]]] = {}
     for item in known_files:
         fname = (item.get("file_name") or "").strip().lower()
         fsize = int(item.get("file_size") or 0)
+        orig_size = int(item.get("original_file_size") or 0)
         if not fname:
             continue
-        grp_key = (fname, fsize)
-        if grp_key not in name_size_groups:
-            name_size_groups[grp_key] = []
-        name_size_groups[grp_key].append(item)
+        clusters = grouped_items.setdefault(fname, [])
+        placed = False
+        for cluster in clusters:
+            rep = cluster[0]
+            rep_size = int(rep.get("file_size") or 0)
+            rep_orig = int(rep.get("original_file_size") or 0)
+            if (
+                fsize == rep_size
+                or (orig_size > 0 and (orig_size == rep_size or orig_size == rep_orig))
+                or (rep_orig > 0 and fsize == rep_orig)
+                or _is_faststart_size_equivalent(fname, fsize, rep_size)
+            ):
+                cluster.append(item)
+                placed = True
+                break
+        if not placed:
+            clusters.append([item])
 
-    for (fname, fsize), grp in name_size_groups.items():
-        if len(grp) > 1:
-            internal_duplicates.append({
-                "file_name": grp[0]["file_name"],
-                "file_size": fsize,
-                "occurrences": len(grp),
-                "messages": grp
-            })
+    for clusters in grouped_items.values():
+        for grp in clusters:
+            if len(grp) > 1:
+                internal_duplicates.append({
+                    "file_name": grp[0]["file_name"],
+                    "file_size": int(grp[0].get("file_size") or 0),
+                    "occurrences": len(grp),
+                    "messages": grp
+                })
 
     # 5. Check incoming files against known files
     file_matches = []
@@ -277,56 +610,18 @@ async def check_duplicates(req: CheckDuplicatesRequest):
         for f in req.files:
             fname = f.get("name", "").strip()
             fsize = int(f.get("size", 0))
-            norm_name = fname.lower()
-
-            # Exact match: same name and same size
-            exact_match = next(
-                (k for k in known_files if k["file_name"].strip().lower() == norm_name and k["file_size"] == fsize),
-                None
-            )
-            # Name only match
-            name_match = next(
-                (k for k in known_files if k["file_name"].strip().lower() == norm_name and k["file_size"] != fsize),
-                None
-            )
-            # Size only match (for files > 100KB)
-            size_match = next(
-                (k for k in known_files if fsize > 1024 * 100 and k["file_size"] == fsize and k["file_name"].strip().lower() != norm_name),
-                None
-            )
-
-            if exact_match:
+            match_res = _classify_file_against_known(fname, fsize, known_files)
+            entry = {
+                "file": f,
+                "status": match_res["status"],
+                "matched_with": match_res["matched_with"],
+                "reason": match_res["reason"],
+            }
+            file_matches.append(entry)
+            if match_res["status"] == "exact_duplicate":
                 duplicates_to_skip.append(f)
-                file_matches.append({
-                    "file": f,
-                    "status": "exact_duplicate",
-                    "matched_with": exact_match,
-                    "reason": f"Already in group (Message #{exact_match.get('message_id', 'DB')})"
-                })
-            elif name_match:
-                file_matches.append({
-                    "file": f,
-                    "status": "same_name_diff_size",
-                    "matched_with": name_match,
-                    "reason": f"Same filename exists in Message #{name_match.get('message_id', 'DB')}, but size differs"
-                })
-                unique_files.append(f)
-            elif size_match:
-                file_matches.append({
-                    "file": f,
-                    "status": "same_size_diff_name",
-                    "matched_with": size_match,
-                    "reason": f"Same file size as '{size_match['file_name']}' in Message #{size_match.get('message_id', 'DB')}"
-                })
-                unique_files.append(f)
             else:
                 unique_files.append(f)
-                file_matches.append({
-                    "file": f,
-                    "status": "unique",
-                    "matched_with": None,
-                    "reason": "New file, not found in group"
-                })
 
     return {
         "target_chat": target_chat,
@@ -476,6 +771,43 @@ async def logout():
     success = await telegram_manager.logout()
     return {"success": success}
 
+def _natural_sort_key(name: str):
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", str(name or ""))]
+
+def _sort_path_items(items: List[Path], sort_order: str) -> List[Path]:
+    mode = (sort_order or "selected").strip().lower()
+    if mode in ("", "selected", "none"):
+        return items
+    if mode == "name_asc":
+        return sorted(items, key=lambda p: _natural_sort_key(p.name))
+    if mode == "name_desc":
+        return sorted(items, key=lambda p: _natural_sort_key(p.name), reverse=True)
+    if mode == "date_asc":
+        return sorted(items, key=lambda p: (p.stat().st_mtime, _natural_sort_key(p.name)))
+    if mode == "date_desc":
+        return sorted(items, key=lambda p: (-p.stat().st_mtime, _natural_sort_key(p.name)))
+    if mode == "size_asc":
+        return sorted(items, key=lambda p: (p.stat().st_size, _natural_sort_key(p.name)))
+    if mode == "size_desc":
+        return sorted(items, key=lambda p: (-p.stat().st_size, _natural_sort_key(p.name)))
+    return items
+
+def _sort_file_dicts(files: List[Dict[str, Any]], sort_order: str) -> List[Dict[str, Any]]:
+    mode = (sort_order or "selected").strip().lower()
+    if mode in ("", "selected", "none", "name_asc"):
+        return sorted(files, key=lambda x: _natural_sort_key(x.get("name", "")))
+    if mode == "name_desc":
+        return sorted(files, key=lambda x: _natural_sort_key(x.get("name", "")), reverse=True)
+    if mode == "date_asc":
+        return sorted(files, key=lambda x: (float(x.get("mtime", 0)), _natural_sort_key(x.get("name", ""))))
+    if mode == "date_desc":
+        return sorted(files, key=lambda x: (-float(x.get("mtime", 0)), _natural_sort_key(x.get("name", ""))))
+    if mode == "size_asc":
+        return sorted(files, key=lambda x: (int(x.get("size", 0)), _natural_sort_key(x.get("name", ""))))
+    if mode == "size_desc":
+        return sorted(files, key=lambda x: (-int(x.get("size", 0)), _natural_sort_key(x.get("name", ""))))
+    return sorted(files, key=lambda x: _natural_sort_key(x.get("name", "")))
+
 @app.post("/api/scan-folder")
 async def scan_folder(req: ScanFolderRequest):
     """Scans a local directory or file path and returns matching files and total size."""
@@ -496,11 +828,12 @@ async def scan_folder(req: ScanFolderRequest):
             )
 
     if p.is_file():
+        st = p.stat()
         return {
             "is_dir": False,
             "count": 1,
-            "total_size": p.stat().st_size,
-            "files": [{"name": p.name, "path": str(p), "size": p.stat().st_size}]
+            "total_size": st.st_size,
+            "files": [{"name": p.name, "path": str(p), "size": st.st_size, "mtime": st.st_mtime}]
         }
 
     # Scan directory
@@ -510,23 +843,422 @@ async def scan_folder(req: ScanFolderRequest):
     for item in p.glob(pattern):
         try:
             if item.is_file() and not item.name.startswith(".") and item.stat().st_size > 0:
-                sz = item.stat().st_size
+                st = item.stat()
                 files.append({
                     "name": item.name,
                     "path": str(item),
-                    "size": sz
+                    "size": st.st_size,
+                    "mtime": st.st_mtime,
                 })
-                total_size += sz
+                total_size += st.st_size
         except (OSError, PermissionError):
             continue
 
-    files.sort(key=lambda x: x["name"])
+    files = _sort_file_dicts(files, req.sort_order)
     return {
         "is_dir": True,
         "count": len(files),
         "total_size": total_size,
         "files": files[:200]
     }
+
+async def _enqueue_source_file_with_optional_split(
+    source_path: Path,
+    original_name: str,
+    target_chat: str,
+    chat_title: Optional[str],
+    caption: Optional[str],
+    media_type: str,
+    force_document: bool,
+    skip_duplicates: bool,
+    existing_items: List[Dict[str, Any]],
+    chunk_size: int,
+    max_retries: int,
+    auto_split: bool,
+    split_bytes: int,
+    split_mode: str,
+    delete_source_after_split: bool,
+    session_id: Optional[str] = None,
+    sequence_order: int = 0,
+) -> Tuple[List[Dict[str, Any]], int, int]:
+    """
+    Queues a single file or splits it into <= split_bytes (~1.9 GB Free Telegram) parts before queueing.
+    Returns (created_tasks, skipped_duplicates_count, split_parts_total).
+    """
+    from . import media_utils
+
+    created: List[Dict[str, Any]] = []
+    skipped = 0
+    split_count = 0
+
+    orig_file_size = os.path.getsize(source_path)
+    needs_split = auto_split and split_bytes > 0 and orig_file_size > split_bytes
+
+    if not needs_split:
+        if skip_duplicates and _classify_file_against_known(original_name, orig_file_size, existing_items)["status"] == "exact_duplicate":
+            logger.info(f"Skipping duplicate file: {original_name} ({orig_file_size} bytes)")
+            if delete_source_after_split and source_path.exists():
+                source_path.unlink()
+            return created, 1, 0
+
+        queued_path = source_path
+        if delete_source_after_split and not force_document and media_type in ("auto", "video"):
+            queued_path = Path(media_utils.ensure_mp4_faststart(str(source_path)))
+
+        file_size = os.path.getsize(queued_path)
+        if skip_duplicates and _classify_file_against_known(original_name, file_size, existing_items)["status"] == "exact_duplicate":
+            logger.info(f"Skipping duplicate file after faststart check: {original_name} ({file_size} bytes)")
+            if delete_source_after_split and queued_path.exists():
+                queued_path.unlink()
+            return created, 1, 0
+
+        total_parts = max(1, (file_size + chunk_size - 1) // chunk_size)
+        task_id = await db.create_task(
+            file_path=str(queued_path),
+            file_name=original_name,
+            file_size=file_size,
+            original_file_size=orig_file_size,
+            file_id=helpers.generate_random_long(),
+            target_chat=target_chat,
+            chat_title=chat_title,
+            caption=caption,
+            media_type=media_type,
+            force_document=force_document,
+            chunk_size=chunk_size,
+            total_parts=total_parts,
+            max_retries=max_retries,
+            session_id=session_id,
+            sequence_order=sequence_order,
+        )
+        task = await db.get_task(task_id)
+        created.append(task)
+        await queue_manager.broadcast("task_queued", {"task": task})
+        return created, 0, 0
+
+    required_bytes = orig_file_size + 256 * 1024 * 1024
+    has_space, free_bytes = media_utils.check_disk_space(UPLOADS_DIR, required_bytes)
+    if not has_space:
+        if delete_source_after_split and source_path.exists():
+            source_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=507,
+            detail=(
+                f"Not enough disk space to split '{original_name}'. "
+                f"Need ~{required_bytes / (1024 ** 3):.1f} GB, only {free_bytes / (1024 ** 3):.1f} GB free."
+            ),
+        )
+
+    await queue_manager.broadcast("status_update", {
+        "message": f"✂️ Splitting {original_name} ({orig_file_size / (1024 * 1024):.0f} MB) into <= {split_bytes // (1024 * 1024)} MB Free-Telegram parts..."
+    })
+    split_work_dir = UPLOADS_DIR / f"split_{helpers.generate_random_long()}"
+    try:
+        parts = await asyncio.to_thread(
+            media_utils.prepare_upload_parts,
+            file_path=str(source_path),
+            original_name=original_name,
+            max_part_bytes=split_bytes,
+            media_type=media_type,
+            force_document=force_document,
+            split_work_dir=split_work_dir,
+            split_mode=split_mode,
+        )
+
+        if delete_source_after_split and len(parts) > 1 and source_path.exists():
+            try:
+                source_path.unlink()
+            except OSError:
+                pass
+
+        return await _enqueue_prepared_parts(
+            parts=parts,
+            target_chat=target_chat,
+            chat_title=chat_title,
+            caption=caption,
+            media_type=media_type,
+            force_document=force_document,
+            skip_duplicates=skip_duplicates,
+            existing_items=existing_items,
+            chunk_size=chunk_size,
+            max_retries=max_retries,
+            session_id=session_id,
+            sequence_order=sequence_order,
+        )
+    except Exception:
+        shutil.rmtree(split_work_dir, ignore_errors=True)
+        if delete_source_after_split and source_path.exists():
+            source_path.unlink(missing_ok=True)
+        raise
+
+
+async def _enqueue_prepared_parts(
+    parts: List[Dict[str, Any]],
+    target_chat: str,
+    chat_title: Optional[str],
+    caption: Optional[str],
+    media_type: str,
+    force_document: bool,
+    skip_duplicates: bool,
+    existing_items: List[Dict[str, Any]],
+    chunk_size: int,
+    max_retries: int,
+    session_id: Optional[str] = None,
+    sequence_order: int = 0,
+) -> Tuple[List[Dict[str, Any]], int, int]:
+    """Creates queue tasks for prepared split (or single) parts, enforcing duplicate checks cleanly."""
+    created: List[Dict[str, Any]] = []
+    skipped = 0
+    split_count = len(parts) if len(parts) > 1 else 0
+    base_caption = (caption or "").strip()
+
+    for part_i, part in enumerate(parts, start=1):
+        p_path = Path(part["path"])
+        p_name = part["file_name"]
+        p_size = int(part["file_size"])
+        if skip_duplicates and _classify_file_against_known(p_name, p_size, existing_items)["status"] == "exact_duplicate":
+            logger.info(f"Skipping already uploaded split part: {p_name} ({p_size} bytes)")
+            if p_path.exists():
+                try:
+                    p_path.unlink()
+                except OSError:
+                    pass
+            skipped += 1
+            continue
+
+        if part.get("is_split"):
+            prefix = f"[Part {part['part_index']}/{part['total_parts']}]"
+            if part.get("is_split_binary"):
+                rejoin_hint = f"(Rejoin: cat {part['source_name']}.part* > {part['source_name']})"
+                p_caption = f"{prefix} {base_caption} {rejoin_hint}".strip() if base_caption else f"{prefix} {rejoin_hint}"
+            else:
+                p_caption = f"{prefix} {base_caption}".strip() if base_caption else f"{prefix} {part['source_name']}"
+        else:
+            p_caption = caption
+
+        total_parts = max(1, (p_size + chunk_size - 1) // chunk_size)
+        seq_val = (int(sequence_order) * 100 + part_i) if (sequence_order and len(parts) > 1) else int(sequence_order or 0)
+        task_id = await db.create_task(
+            file_path=str(p_path),
+            file_name=p_name,
+            file_size=p_size,
+            original_file_size=int(part.get("original_file_size") or p_size),
+            file_id=helpers.generate_random_long(),
+            target_chat=target_chat,
+            chat_title=chat_title,
+            caption=p_caption,
+            media_type=part.get("media_type", media_type),
+            force_document=bool(part.get("force_document", force_document)),
+            chunk_size=chunk_size,
+            total_parts=total_parts,
+            max_retries=max_retries,
+            session_id=session_id,
+            sequence_order=seq_val,
+        )
+        task = await db.get_task(task_id)
+        created.append(task)
+        await queue_manager.broadcast("task_queued", {"task": task})
+
+    return created, skipped, split_count
+
+
+def _resolve_split_settings(
+    cfg: Dict[str, Any],
+    auto_split: Optional[bool],
+    split_size_mb: Optional[int],
+) -> Tuple[int, int, bool, int, int]:
+    """Returns (chunk_size, max_retries, effective_auto_split, effective_split_mb, split_bytes)."""
+    chunk_size_kb = int(cfg.get("chunk_size_kb", 512))
+    chunk_size = chunk_size_kb * 1024
+    max_retries = int(cfg.get("max_retries", 10))
+    effective_auto_split = bool(cfg.get("auto_split_large_files", True) if auto_split is None else auto_split)
+    effective_split_mb = max(1, int(split_size_mb if split_size_mb is not None else cfg.get("split_size_mb", 1900)))
+    split_bytes = effective_split_mb * 1024 * 1024
+    return chunk_size, max_retries, effective_auto_split, effective_split_mb, split_bytes
+
+
+@app.post("/api/upload-stream")
+async def upload_file_stream(
+    request: Request,
+    file_name: str = Query(...),
+    file_size: int = Query(0),
+    target_chat: str = Query(...),
+    chat_title: Optional[str] = Query(None),
+    caption: Optional[str] = Query(None),
+    media_type: str = Query("auto"),
+    force_document: bool = Query(False),
+    skip_duplicates: bool = Query(False),
+    auto_split: Optional[bool] = Query(None),
+    split_size_mb: Optional[int] = Query(None),
+    split_mode: str = Query("auto"),
+    session_id: Optional[str] = Query(None),
+    sequence_order: int = Query(0),
+):
+    """
+    Raw streaming upload endpoint that avoids Starlette's SpooledTemporaryFile multipart copy.
+    When splitting into binary parts, writes chunks directly to <= split_bytes .partNNN files (1x disk usage).
+    """
+    from . import media_utils as _mu
+
+    safe_filename = Path(file_name).name
+    if not safe_filename:
+        raise HTTPException(status_code=400, detail="Invalid filename.")
+
+    cfg = load_config()
+    chunk_size, max_retries, effective_auto_split, effective_split_mb, split_bytes = _resolve_split_settings(
+        cfg, auto_split, split_size_mb
+    )
+    expected_size = file_size if file_size > 0 else int(request.headers.get("content-length") or 0)
+
+    will_split_binary = (
+        effective_auto_split
+        and split_bytes > 0
+        and expected_size > split_bytes
+        and (
+            split_mode == "binary"
+            or force_document
+            or _mu.detect_media_type(safe_filename, media_type) != "video"
+        )
+    )
+
+    is_oversized_video = (
+        effective_auto_split
+        and split_bytes > 0
+        and expected_size > split_bytes
+        and not will_split_binary
+    )
+
+    headroom = 256 * 1024 * 1024
+    if expected_size > 0:
+        multiplier = 2.05 if is_oversized_video else 1.02
+        required_bytes = int(expected_size * multiplier) + headroom
+        has_space, free_bytes = _mu.check_disk_space(UPLOADS_DIR, required_bytes)
+        if not has_space:
+            free_gb = free_bytes / (1024 ** 3)
+            needed_gb = required_bytes / (1024 ** 3)
+            tip = (
+                "Switch Split Mode to 'Exact Binary Parts' or use 'Local Server Path' to avoid needing 2x disk space."
+                if is_oversized_video
+                else "Free up space or use 'Local Server Path' instead."
+            )
+            raise HTTPException(
+                status_code=507,
+                detail=f"Not enough disk space for '{safe_filename}'. Need ~{needed_gb:.1f} GB, only {free_gb:.1f} GB free. {tip}",
+            )
+
+    split_work_dir: Optional[Path] = None
+    dest_path: Optional[Path] = None
+    splitter = None
+    existing_items = await db.get_completed_tasks_by_chat(target_chat) if skip_duplicates else []
+
+    try:
+        if will_split_binary:
+            split_work_dir = UPLOADS_DIR / f"split_{helpers.generate_random_long()}"
+            splitter = _mu.StreamingBinarySplitter(safe_filename, expected_size, split_bytes, split_work_dir)
+            await queue_manager.broadcast("status_update", {
+                "message": f"✂️ Streaming & splitting '{safe_filename}' ({expected_size / (1024 ** 3):.2f} GB) → ≤{effective_split_mb} MB parts..."
+            })
+
+            pending = bytearray()
+            flush_threshold = 4 * 1024 * 1024
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                pending.extend(chunk)
+                if len(pending) >= flush_threshold:
+                    data = bytes(pending)
+                    pending.clear()
+                    await asyncio.to_thread(splitter.write_chunk, data)
+
+            if pending:
+                data = bytes(pending)
+                pending.clear()
+                await asyncio.to_thread(splitter.write_chunk, data)
+
+            parts = await asyncio.to_thread(splitter.finalize)
+            if not parts:
+                raise HTTPException(status_code=400, detail="Uploaded file stream was empty.")
+
+            created_tasks, skipped_count, split_parts_created = await _enqueue_prepared_parts(
+                parts=parts,
+                target_chat=target_chat,
+                chat_title=chat_title,
+                caption=caption,
+                media_type="document",
+                force_document=True,
+                skip_duplicates=skip_duplicates,
+                existing_items=existing_items,
+                chunk_size=chunk_size,
+                max_retries=max_retries,
+                session_id=session_id or reports.make_session_id(),
+                sequence_order=sequence_order,
+            )
+        else:
+            dest_path = UPLOADS_DIR / f"{helpers.generate_random_long()}_{safe_filename}"
+            buf = bytearray()
+            flush_threshold = 4 * 1024 * 1024
+            with open(dest_path, "wb") as out_fp:
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    buf.extend(chunk)
+                    if len(buf) >= flush_threshold:
+                        data = bytes(buf)
+                        buf.clear()
+                        await asyncio.to_thread(out_fp.write, data)
+                if buf:
+                    data = bytes(buf)
+                    buf.clear()
+                    await asyncio.to_thread(out_fp.write, data)
+
+            created_tasks, skipped_count, split_parts_created = await _enqueue_source_file_with_optional_split(
+                source_path=dest_path,
+                original_name=safe_filename,
+                target_chat=target_chat,
+                chat_title=chat_title,
+                caption=caption,
+                media_type=media_type,
+                force_document=force_document,
+                skip_duplicates=skip_duplicates,
+                existing_items=existing_items,
+                chunk_size=chunk_size,
+                max_retries=max_retries,
+                auto_split=effective_auto_split,
+                split_bytes=split_bytes,
+                split_mode=split_mode,
+                delete_source_after_split=True,
+                session_id=session_id or reports.make_session_id(),
+                sequence_order=sequence_order,
+            )
+
+        queue_manager.trigger()
+        return {
+            "success": True,
+            "queued_count": len(created_tasks),
+            "skipped_duplicates_count": skipped_count,
+            "split_parts_count": split_parts_created,
+            "queue_paused": queue_manager.is_queue_paused,
+            "task_id": created_tasks[0]["id"] if created_tasks else None,
+            "task": created_tasks[0] if created_tasks else None,
+            "tasks": created_tasks,
+        }
+    except HTTPException:
+        if splitter is not None:
+            splitter.abort()
+        elif split_work_dir and split_work_dir.exists():
+            shutil.rmtree(split_work_dir, ignore_errors=True)
+        if dest_path and dest_path.exists():
+            dest_path.unlink(missing_ok=True)
+        raise
+    except Exception as e:
+        if splitter is not None:
+            splitter.abort()
+        elif split_work_dir and split_work_dir.exists():
+            shutil.rmtree(split_work_dir, ignore_errors=True)
+        if dest_path and dest_path.exists():
+            dest_path.unlink(missing_ok=True)
+        logger.error(f"Streaming upload error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
 
 @app.post("/api/upload")
 async def upload_files(
@@ -536,83 +1268,135 @@ async def upload_files(
     caption: Optional[str] = Form(None),
     media_type: str = Form("auto"),
     force_document: bool = Form(False),
-    skip_duplicates: bool = Form(False)
+    skip_duplicates: bool = Form(False),
+    auto_split: Optional[bool] = Form(None),
+    split_size_mb: Optional[int] = Form(None),
+    split_mode: str = Form("auto"),
 ):
-    """Handles single or multiple browser file uploads, stores locally, and queues for resumable upload."""
+    """Handles multipart browser uploads, auto-splits >1.9GB if enabled, and cleans up temp staging on failure."""
     if not files:
         raise HTTPException(status_code=400, detail="No files provided.")
 
     cfg = load_config()
-    chunk_size_kb = int(cfg.get("chunk_size_kb", 512))
-    chunk_size = chunk_size_kb * 1024
-    max_retries = int(cfg.get("max_retries", 10))
+    chunk_size, max_retries, effective_auto_split, effective_split_mb, split_bytes = _resolve_split_settings(
+        cfg, auto_split, split_size_mb
+    )
 
     created_tasks = []
     skipped_count = 0
+    split_parts_created = 0
 
     try:
-        from . import media_utils
-        existing_set = set()
-        if skip_duplicates:
-            existing_items = await db.get_completed_tasks_by_chat(target_chat)
-            existing_set = {(x["file_name"].strip().lower(), int(x["file_size"])) for x in existing_items}
+        from . import media_utils as _mu
+        existing_items = await db.get_completed_tasks_by_chat(target_chat) if skip_duplicates else []
 
         for f in files:
             safe_filename = Path(f.filename).name
-            dest_path = UPLOADS_DIR / f"{helpers.generate_random_long()}_{safe_filename}"
-            with open(dest_path, "wb") as buffer:
-                shutil.copyfileobj(f.file, buffer)
+            file_content_length = f.size or 0
 
-            # Ensure MP4 faststart for instant streaming
-            if not force_document and media_type in ("auto", "video"):
-                dest_path = Path(media_utils.ensure_mp4_faststart(str(dest_path)))
+            required_bytes = max(int(file_content_length * 1.1), 200 * 1024 * 1024)
+            has_space, free_bytes = _mu.check_disk_space(UPLOADS_DIR, required_bytes)
+            if not has_space:
+                free_gb = free_bytes / (1024 ** 3)
+                needed_gb = required_bytes / (1024 ** 3)
+                raise HTTPException(
+                    status_code=507,
+                    detail=f"Not enough disk space to stage '{safe_filename}'. "
+                           f"Need ~{needed_gb:.1f} GB, only {free_gb:.1f} GB free. "
+                           f"Free up space and try again, or use the Local Server Path option instead."
+                )
 
-            file_size = os.path.getsize(dest_path)
+            will_split_binary = (
+                effective_auto_split
+                and file_content_length > 0
+                and file_content_length > split_bytes
+                and (split_mode == "binary" or force_document
+                     or _mu.detect_media_type(safe_filename, media_type) != "video")
+            )
 
-            if skip_duplicates and (safe_filename.lower(), file_size) in existing_set:
-                logger.info(f"Skipping duplicate file: {safe_filename} ({file_size} bytes)")
-                if dest_path.exists():
-                    dest_path.unlink()
-                skipped_count += 1
+            if will_split_binary:
+                split_work_dir = UPLOADS_DIR / f"split_{helpers.generate_random_long()}"
+                await queue_manager.broadcast("status_update", {
+                    "message": f"✂️ Streaming-split '{safe_filename}' ({file_content_length / (1024 ** 3):.2f} GB) → ≤{effective_split_mb} MB parts..."
+                })
+                parts = await asyncio.to_thread(
+                    _mu.split_upload_stream_binary,
+                    f.file,
+                    safe_filename,
+                    file_content_length,
+                    split_bytes,
+                    split_work_dir,
+                )
+                try:
+                    new_tasks, skipped, split_parts = await _enqueue_prepared_parts(
+                        parts=parts,
+                        target_chat=target_chat,
+                        chat_title=chat_title,
+                        caption=caption,
+                        media_type="document",
+                        force_document=True,
+                        skip_duplicates=skip_duplicates,
+                        existing_items=existing_items,
+                        chunk_size=chunk_size,
+                        max_retries=max_retries,
+                    )
+                except Exception:
+                    shutil.rmtree(split_work_dir, ignore_errors=True)
+                    raise
+                created_tasks.extend(new_tasks)
+                skipped_count += skipped
+                split_parts_created += split_parts
                 continue
 
-            total_parts = (file_size + chunk_size - 1) // chunk_size
-            file_id = helpers.generate_random_long()
+            dest_path = UPLOADS_DIR / f"{helpers.generate_random_long()}_{safe_filename}"
+            try:
+                with open(dest_path, "wb") as buffer:
+                    shutil.copyfileobj(f.file, buffer)
+            except Exception:
+                dest_path.unlink(missing_ok=True)
+                raise
 
-            task_id = await db.create_task(
-                file_path=str(dest_path),
-                file_name=safe_filename,
-                file_size=file_size,
-                file_id=file_id,
+            new_tasks, skipped, split_parts = await _enqueue_source_file_with_optional_split(
+                source_path=dest_path,
+                original_name=safe_filename,
                 target_chat=target_chat,
                 chat_title=chat_title,
                 caption=caption,
                 media_type=media_type,
                 force_document=force_document,
+                skip_duplicates=skip_duplicates,
+                existing_items=existing_items,
                 chunk_size=chunk_size,
-                total_parts=total_parts,
-                max_retries=max_retries
+                max_retries=max_retries,
+                auto_split=effective_auto_split,
+                split_bytes=split_bytes,
+                split_mode=split_mode,
+                delete_source_after_split=True,
             )
-            task = await db.get_task(task_id)
-            created_tasks.append(task)
-            await queue_manager.broadcast("task_queued", {"task": task})
+            created_tasks.extend(new_tasks)
+            skipped_count += skipped
+            split_parts_created += split_parts
 
         queue_manager.trigger()
         return {
             "success": True,
             "queued_count": len(created_tasks),
             "skipped_duplicates_count": skipped_count,
+            "split_parts_count": split_parts_created,
+            "queue_paused": queue_manager.is_queue_paused,
             "task_id": created_tasks[0]["id"] if created_tasks else None,
             "task": created_tasks[0] if created_tasks else None,
             "tasks": created_tasks
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Upload error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/upload-local")
 async def upload_local_path(req: LocalFileUploadRequest):
-    """Queues a single file or an entire directory of files from the local disk."""
+    """Queues a single file or directory from local disk, auto-splitting >1.9GB files for Free Telegram."""
     raw_path = os.path.expanduser(req.file_path.strip())
     p = Path(raw_path).resolve()
     if not p.exists():
@@ -644,65 +1428,135 @@ async def upload_local_path(req: LocalFileUploadRequest):
         if not files_to_queue:
             hint = " (If it contains subfolders, make sure 'Include subfolders recursively' is checked, or drag and drop the folder into the box above)."
             raise HTTPException(status_code=400, detail=f"No valid files found in directory: {raw_path}{hint}")
+        files_to_queue = _sort_path_items(files_to_queue, req.sort_order)
 
     cfg = load_config()
-    chunk_size_kb = int(cfg.get("chunk_size_kb", 512))
-    chunk_size = chunk_size_kb * 1024
-    max_retries = int(cfg.get("max_retries", 10))
+    chunk_size, max_retries, effective_auto_split, effective_split_mb, split_bytes = _resolve_split_settings(
+        cfg, req.auto_split, req.split_size_mb
+    )
 
     created_tasks = []
     skipped_count = 0
+    split_parts_created = 0
     try:
-        existing_set = set()
-        if req.skip_duplicates:
-            existing_items = await db.get_completed_tasks_by_chat(req.target_chat)
-            existing_set = {(x["file_name"].strip().lower(), int(x["file_size"])) for x in existing_items}
+        existing_items = await db.get_completed_tasks_by_chat(req.target_chat) if req.skip_duplicates else []
+        batch_session_id = reports.make_session_id()
+        save_config({
+            "default_target_chat": req.target_chat.strip(),
+            "default_chat_title": (req.chat_title or "").strip(),
+        })
 
-        for file_item in files_to_queue:
-            file_size = file_item.stat().st_size
-            if req.skip_duplicates and (file_item.name.lower(), file_size) in existing_set:
-                logger.info(f"Skipping duplicate local file: {file_item.name} ({file_size} bytes)")
-                skipped_count += 1
-                continue
-
-            total_parts = (file_size + chunk_size - 1) // chunk_size
-            file_id = helpers.generate_random_long()
-
-            task_id = await db.create_task(
-                file_path=str(file_item),
-                file_name=file_item.name,
-                file_size=file_size,
-                file_id=file_id,
+        for seq_idx, file_item in enumerate(files_to_queue, start=1):
+            new_tasks, skipped, split_parts = await _enqueue_source_file_with_optional_split(
+                source_path=file_item,
+                original_name=file_item.name,
                 target_chat=req.target_chat,
                 chat_title=req.chat_title,
                 caption=req.caption,
                 media_type=req.media_type,
                 force_document=req.force_document,
+                skip_duplicates=req.skip_duplicates,
+                existing_items=existing_items,
                 chunk_size=chunk_size,
-                total_parts=total_parts,
-                max_retries=max_retries
+                max_retries=max_retries,
+                auto_split=effective_auto_split,
+                split_bytes=split_bytes,
+                split_mode=req.split_mode,
+                delete_source_after_split=False,
+                session_id=batch_session_id,
+                sequence_order=seq_idx,
             )
-            task = await db.get_task(task_id)
-            created_tasks.append(task)
-            await queue_manager.broadcast("task_queued", {"task": task})
+            created_tasks.extend(new_tasks)
+            skipped_count += skipped
+            split_parts_created += split_parts
+
+        if created_tasks:
+            await asyncio.to_thread(reports.write_session_report, batch_session_id, created_tasks)
 
         queue_manager.trigger()
         return {
             "success": True,
             "queued_count": len(created_tasks),
             "skipped_duplicates_count": skipped_count,
+            "split_parts_count": split_parts_created,
+            "queue_paused": queue_manager.is_queue_paused,
             "task_id": created_tasks[0]["id"] if created_tasks else None,
             "task": created_tasks[0] if created_tasks else None,
             "tasks": created_tasks
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Local file/dir queue error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/tasks")
-async def list_tasks(status: Optional[str] = None, limit: int = 100):
-    tasks = await db.list_tasks(status=status, limit=limit)
-    return {"tasks": tasks}
+async def list_tasks(status: Optional[str] = None, limit: Optional[int] = None, offset: int = 0):
+    tasks = await db.list_tasks(status=status, limit=limit, offset=offset)
+    return {
+        "tasks": tasks,
+        "total_count": len(tasks),
+        "queue_paused": queue_manager.is_queue_paused,
+    }
+
+@app.post("/api/queue/pause-all")
+async def pause_all_queue():
+    paused_count = await queue_manager.pause_all()
+    return {"success": True, "queue_paused": True, "paused_count": paused_count}
+
+@app.post("/api/queue/resume-all")
+async def resume_all_queue():
+    resumed_count = await queue_manager.resume_all()
+    return {"success": True, "queue_paused": False, "resumed_count": resumed_count}
+
+@app.post("/api/queue/cancel-queued")
+async def cancel_queued():
+    cancelled_count = await queue_manager.cancel_queued()
+    return {"success": True, "cancelled_count": cancelled_count}
+
+@app.post("/api/tasks/{task_id}/skip-hold")
+async def skip_task_hold(task_id: int):
+    ok = await queue_manager.skip_order_hold(task_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return {"success": True, "task_id": task_id}
+
+@app.post("/api/qos")
+async def set_qos_limit(req: QosUpdateRequest):
+    mbps = queue_manager.set_speed_limit_mbps(req.speed_limit_mbps)
+    return {"success": True, "speed_limit_mbps": mbps}
+
+@app.post("/api/preferences/destination")
+async def save_destination_pref(req: DestinationPrefRequest):
+    save_config({
+        "default_target_chat": req.target_chat.strip(),
+        "default_chat_title": req.chat_title.strip(),
+    })
+    return {"success": True, "default_target_chat": req.target_chat.strip(), "default_chat_title": req.chat_title.strip()}
+
+@app.get("/api/reports")
+async def get_reports():
+    return {"reports": reports.list_reports(), "reports_dir": str(reports.get_reports_dir())}
+
+@app.get("/api/reports/{filename}")
+async def download_report_file(filename: str):
+    fp = reports.resolve_report_file(filename)
+    if not fp:
+        raise HTTPException(status_code=404, detail="Report file not found")
+    return FileResponse(path=str(fp), filename=fp.name)
+
+@app.post("/api/reports/export")
+async def export_session_report(req: Optional[ReportExportRequest] = None):
+    sid = (req.session_id.strip() if req and req.session_id else "") or await db.get_latest_session_id()
+    if sid:
+        tasks = await db.get_tasks_by_session(sid)
+    else:
+        sid = reports.make_session_id()
+        tasks = await db.list_tasks(limit=None)
+    if not tasks:
+        raise HTTPException(status_code=404, detail="No upload tasks available to export.")
+    meta = await asyncio.to_thread(reports.write_session_report, sid, tasks)
+    return {"success": True, "report": meta}
 
 @app.get("/api/tasks/{task_id}")
 async def get_task(task_id: int):
@@ -733,8 +1587,23 @@ async def retry_task(task_id: int):
 
 @app.delete("/api/tasks/{task_id}")
 async def delete_task(task_id: int):
+    task = await db.get_task(task_id)
     await queue_manager.cancel_task(task_id)
     success = await db.delete_task(task_id)
+    if success and task and task.get("file_path"):
+        try:
+            fp = Path(task["file_path"]).resolve()
+            uploads_root = UPLOADS_DIR.resolve()
+            if fp.exists() and fp.is_relative_to(uploads_root):
+                fp.unlink()
+                parent = fp.parent
+                if parent != uploads_root and parent.is_relative_to(uploads_root) and parent.name.startswith("split_"):
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        pass
+        except Exception:
+            pass
     return {"success": success}
 
 @app.post("/api/tasks/clear-completed")
@@ -826,6 +1695,15 @@ async def get_settings():
 @app.post("/api/settings")
 async def update_settings(req: SettingsUpdateRequest):
     updates = {k: v for k, v in req.model_dump().items() if v is not None}
+    if "parallel_mtproto_sockets" in updates:
+        updates["parallel_mtproto_sockets"] = max(1, min(4, int(updates["parallel_mtproto_sockets"])))
+    if "max_concurrent_chunks" in updates:
+        updates["max_concurrent_chunks"] = max(1, min(12, int(updates["max_concurrent_chunks"])))
+    if "max_simultaneous_files" in updates:
+        updates["max_simultaneous_files"] = max(1, min(4, int(updates["max_simultaneous_files"])))
+    if "speed_limit_mbps" in updates:
+        updates["speed_limit_mbps"] = max(0.0, float(updates["speed_limit_mbps"]))
+        rate_limiter.set_limit_mbps(updates["speed_limit_mbps"])
     saved = save_config(updates)
     return {"success": True, "settings": saved}
 

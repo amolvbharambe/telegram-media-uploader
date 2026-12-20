@@ -125,6 +125,77 @@ class TestUploadCacheManagement(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(completed_history), 1)
         self.assertEqual(completed_history[0]["id"], t_done)
 
+    async def test_auto_clear_task_cache_removes_staged_split_and_thumb_preserving_external(self):
+        from app import queue_manager as qm_mod
+        from app.queue_manager import QueueManager
+
+        orig_qm_uploads = self._orig_uploads
+        orig_cfg_uploads = sys.modules["app.config"].UPLOADS_DIR
+        orig_cfg_thumbs = sys.modules["app.config"].THUMBS_DIR
+        sys.modules["app.config"].UPLOADS_DIR = self._uploads
+        sys.modules["app.config"].THUMBS_DIR = self._thumbs
+        try:
+            split_dir = self._uploads / "split_999"
+            split_dir.mkdir()
+            staged_part = split_dir / "video_part1.mp4"
+            staged_part.write_bytes(b"V" * 2048)
+            fs_leftover = split_dir / "video_part1.mp4.faststart.mp4"
+            fs_leftover.write_bytes(b"F" * 512)
+            thumb = self._thumbs / "thumb_video_part1_2048.jpg"
+            thumb.write_bytes(b"J" * 256)
+
+            t_id = await db.create_task(
+                file_path=str(staged_part),
+                file_name="video_part1.mp4",
+                file_size=2048,
+                file_id=777,
+                target_chat="-1001",
+                chunk_size=1024,
+                total_parts=2,
+            )
+            await db.update_task_status(t_id, status="completed", message_id=101)
+
+            ext_src = self._external / "keep_me_forever.mp4"
+            ext_src.write_bytes(b"X" * 4096)
+            t_ext = await db.create_task(
+                file_path=str(ext_src),
+                file_name="keep_me_forever.mp4",
+                file_size=4096,
+                file_id=778,
+                target_chat="-1001",
+                chunk_size=1024,
+                total_parts=4,
+            )
+            await db.update_task_status(t_ext, status="completed", message_id=102)
+            ext_thumb = self._thumbs / "thumb_keep_me_forever_4096.jpg"
+            ext_thumb.write_bytes(b"K" * 128)
+
+            qm = QueueManager()
+            await qm._cleanup_finished_task_cache(
+                file_path=str(staged_part),
+                thumb_path=str(thumb),
+                auto_clear_cache=True,
+                auto_delete_local=False,
+            )
+            await qm._cleanup_finished_task_cache(
+                file_path=str(ext_src),
+                thumb_path=str(ext_thumb),
+                auto_clear_cache=True,
+                auto_delete_local=False,
+            )
+
+            self.assertFalse(staged_part.exists())
+            self.assertFalse(fs_leftover.exists())
+            self.assertFalse(split_dir.exists())
+            self.assertFalse(thumb.exists())
+            # External source file MUST remain untouched; its generated thumbnail is cleaned
+            self.assertTrue(ext_src.exists())
+            self.assertFalse(ext_thumb.exists())
+        finally:
+            sys.modules["app.config"].UPLOADS_DIR = orig_cfg_uploads
+            sys.modules["app.config"].THUMBS_DIR = orig_cfg_thumbs
+            _ = (qm_mod, orig_qm_uploads)
+
 
 if __name__ == "__main__":
     unittest.main()

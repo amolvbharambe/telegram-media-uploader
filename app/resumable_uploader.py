@@ -3,10 +3,13 @@ import time
 import hashlib
 import asyncio
 import logging
-from typing import Optional, Callable, Dict, Any
+from typing import Optional, Callable, Dict, Any, List
 
 from telethon import TelegramClient, functions, types, errors, helpers, utils
+from telethon.network import MTProtoSender
+from telethon.tl.alltlobjects import LAYER
 from . import db
+from .rate_limiter import rate_limiter
 
 logger = logging.getLogger("resumable_uploader")
 logger.setLevel(logging.INFO)
@@ -27,7 +30,7 @@ class UploadPausedException(Exception):
     pass
 
 class ResumableUploader:
-    PART_UPLOAD_TIMEOUT = 45.0
+    PART_UPLOAD_TIMEOUT = 90.0
     ENTITY_RESOLVE_TIMEOUT = 30.0
     SEND_FILE_TIMEOUT = 180.0
 
@@ -39,7 +42,10 @@ class ResumableUploader:
         cancel_event: Optional[asyncio.Event] = None,
         pause_event: Optional[asyncio.Event] = None,
         shutdown_event: Optional[asyncio.Event] = None,
-        max_concurrent: int = 3
+        max_concurrent: int = 4,
+        parallel_sockets: int = 3,
+        include_filename_in_caption: bool = True,
+        before_send_gate: Optional[Callable[[], Any]] = None,
     ):
         self.client = client
         self.task_id = task_id
@@ -47,7 +53,11 @@ class ResumableUploader:
         self.cancel_event = cancel_event or asyncio.Event()
         self.pause_event = pause_event
         self.shutdown_event = shutdown_event
-        self.max_concurrent = max_concurrent
+        self.max_concurrent = max(1, int(max_concurrent))
+        self.parallel_sockets = max(1, min(4, int(parallel_sockets)))
+        self.include_filename_in_caption = bool(include_filename_in_caption)
+        self.before_send_gate = before_send_gate
+        self.active_socket_count = 1
 
         # Speed calculation variables
         self._start_time = time.time()
@@ -83,7 +93,8 @@ class ResumableUploader:
         if not task:
             raise ValueError(f"Task {self.task_id} not found in database.")
 
-        file_path = task["file_path"]
+        from .config import resolve_uploads_path
+        file_path = resolve_uploads_path(task["file_path"])
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"File {file_path} does not exist on disk.")
 
@@ -170,8 +181,23 @@ class ResumableUploader:
 
         # Prepare send_file options
         force_document = bool(task["force_document"])
-        caption = task["caption"] or ""
+        raw_caption = (task["caption"] or "").strip()
+        if self.include_filename_in_caption and file_name:
+            if not raw_caption:
+                caption = file_name
+            elif file_name not in raw_caption:
+                caption = f"{raw_caption}\n📎 {file_name}"
+            else:
+                caption = raw_caption
+        else:
+            caption = raw_caption
         media_type = task["media_type"]
+
+        # Optional strict-order delivery gate (parallel chunks finish early, send_file preserves exact order)
+        if self.before_send_gate is not None:
+            gate_res = self.before_send_gate()
+            if asyncio.iscoroutine(gate_res):
+                await gate_res
 
         if media_type == "document":
             force_document = True
@@ -185,6 +211,7 @@ class ResumableUploader:
                 force_document=force_document
             )
         )
+        self.last_thumb_path = thumb_path
 
         # If sending an image in exact file size mode, send as document with DocumentAttributeImageSize
         # so Telegram servers never compress or re-encode the original image bytes!
@@ -208,8 +235,9 @@ class ResumableUploader:
         if thumb_path and os.path.exists(thumb_path):
             send_kwargs["thumb"] = thumb_path
 
-        # Deliver message; repair single missing DC parts inline, or reset file_id if expired
+        # Deliver message; repair single missing DC parts inline, follow migrated peers, or reset file_id if expired
         repaired_parts = set()
+        retried_migration = False
         while True:
             try:
                 sent_message = await self._await_network(
@@ -218,6 +246,23 @@ class ResumableUploader:
                     context=f"finalizing message delivery for {file_name}"
                 )
                 break
+            except errors.PeerIdInvalidError as e:
+                if not retried_migration:
+                    retried_migration = True
+                    from .telegram_client import telegram_manager
+                    migrated = await telegram_manager.resolve_migrated_peer(
+                        self.client,
+                        send_kwargs["entity"],
+                        raw_target=target_chat,
+                    )
+                    if migrated != send_kwargs["entity"]:
+                        logger.info(f"Task {self.task_id}: Retrying SendMediaRequest on migrated supergroup peer.")
+                        send_kwargs["entity"] = migrated
+                        continue
+                raise ValueError(
+                    f"Telegram rejected destination '{target_chat}' (PeerIdInvalidError). "
+                    "If this group was upgraded to a supergroup, select its -100... supergroup ID or send /start in the group."
+                ) from e
             except errors.FilePartMissingError as e:
                 missing_idx = getattr(e, "which", None)
                 if (
@@ -270,6 +315,105 @@ class ResumableUploader:
 
         return message_id
 
+    async def _open_extra_senders(self, needed_count: int) -> List[Any]:
+        """
+        Opens up to (parallel_sockets - 1) additional MTProto TCP connections to the
+        home DC sharing the authorized auth_key (each with a unique random session_id).
+        Returns only successfully connected senders; failures fall back to primary client.
+        """
+        extra_target = min(max(0, self.parallel_sockets - 1), max(0, needed_count - 1))
+        if extra_target <= 0:
+            return []
+
+        session = getattr(self.client, "session", None)
+        auth_key = getattr(session, "auth_key", None)
+        dc_id = getattr(session, "dc_id", None)
+        conn_cls = getattr(self.client, "_connection", None)
+        get_dc = getattr(self.client, "_get_dc", None)
+        loggers = getattr(self.client, "_log", None)
+        if (
+            not auth_key
+            or not getattr(auth_key, "key", None)
+            or not dc_id
+            or not callable(conn_cls)
+            or not callable(get_dc)
+            or not isinstance(loggers, dict)
+        ):
+            return []
+
+        try:
+            dc = await asyncio.wait_for(get_dc(dc_id), timeout=15.0)
+        except Exception as e:
+            logger.warning(f"Task {self.task_id}: Could not resolve DC {dc_id} for parallel sockets: {e}")
+            return []
+
+        base_init = getattr(self.client, "_init_request", None)
+        proxy = getattr(self.client, "_proxy", None)
+        local_addr = getattr(self.client, "_local_addr", None)
+
+        async def _connect_one(idx: int):
+            sender = MTProtoSender(
+                auth_key,
+                loggers=loggers,
+                retries=2,
+                delay=1,
+                auto_reconnect=False,
+                connect_timeout=15,
+            )
+            try:
+                await asyncio.wait_for(
+                    sender.connect(
+                        conn_cls(
+                            dc.ip_address,
+                            dc.port,
+                            dc.id,
+                            loggers=loggers,
+                            proxy=proxy,
+                            local_addr=local_addr,
+                        )
+                    ),
+                    timeout=20.0,
+                )
+                if base_init is not None:
+                    init_copy = functions.InitConnectionRequest(
+                        api_id=base_init.api_id,
+                        device_model=base_init.device_model,
+                        system_version=base_init.system_version,
+                        app_version=base_init.app_version,
+                        system_lang_code=base_init.system_lang_code,
+                        lang_pack=base_init.lang_pack,
+                        lang_code=base_init.lang_code,
+                        query=functions.help.GetConfigRequest(),
+                        proxy=getattr(base_init, "proxy", None),
+                        params=getattr(base_init, "params", None),
+                    )
+                    init_req = functions.InvokeWithLayerRequest(LAYER, init_copy)
+                    await asyncio.wait_for(sender.send(init_req), timeout=20.0)
+                return sender
+            except Exception as e:
+                logger.warning(
+                    f"Task {self.task_id}: Parallel MTProto socket #{idx + 1} failed ({e}); using fewer sockets."
+                )
+                try:
+                    await asyncio.wait_for(sender.disconnect(), timeout=4.0)
+                except Exception:
+                    pass
+                return None
+
+        results = await asyncio.gather(*[_connect_one(i) for i in range(extra_target)], return_exceptions=True)
+        return [r for r in results if r is not None and not isinstance(r, BaseException)]
+
+    async def _close_extra_senders(self, extra_senders: List[Any]):
+        """Safely disconnects any extra MTProto senders opened for this upload."""
+        if not extra_senders:
+            return
+        async def _close_one(s):
+            try:
+                await asyncio.wait_for(s.disconnect(), timeout=4.0)
+            except Exception:
+                pass
+        await asyncio.gather(*[_close_one(s) for s in extra_senders], return_exceptions=True)
+
     async def _upload_parts(
         self,
         part_indices: list,
@@ -282,14 +426,106 @@ class ResumableUploader:
         completed_count: int,
         uploaded_bytes: int,
     ):
-        """Concurrently uploads the specified chunk indices with timeout and DB persistence."""
-        semaphore = asyncio.Semaphore(self.max_concurrent)
+        """Concurrently uploads chunks using 1-4 parallel MTProto sockets, single FD, and batched DB checkpoints."""
+        if not part_indices:
+            return
+
+        extra_senders = await self._open_extra_senders(len(part_indices))
+        senders: List[Any] = [None] + extra_senders  # None = primary self.client
+        dead_senders = set()
+        self.active_socket_count = len(senders)
+
+        # Keep every open parallel socket busy even if max_concurrent_chunks < active_socket_count
+        worker_count = max(1, min(max(self.max_concurrent, len(senders)), len(part_indices), 12))
+        logger.info(
+            f"Task {self.task_id}: Uploading {len(part_indices)} part(s) across "
+            f"{len(senders)} MTProto socket(s) ({worker_count} worker(s))."
+        )
+        part_iter = iter(part_indices)
         lock = asyncio.Lock()
+        db_lock = asyncio.Lock()
         failed_event = asyncio.Event()
         completed_parts_count = completed_count
         current_bytes = uploaded_bytes
+        pending_db_parts = []
+        last_db_flush = time.time()
 
-        async def upload_part(part_index: int):
+        # Open source file once cleanly instead of 3,700+ open/close syscalls & 1.8GB coroutine buffering
+        use_pread = hasattr(os, "pread")
+        fd = os.open(file_path, os.O_RDONLY) if use_pread else None
+        fallback_file = None if use_pread else open(file_path, "rb")
+        read_lock = None if use_pread else asyncio.Lock()
+
+        def _read_chunk(offset: int, length: int) -> bytes:
+            if fd is not None:
+                chunks = []
+                remaining = length
+                cur_off = offset
+                while remaining > 0:
+                    block = os.pread(fd, remaining, cur_off)
+                    if not block:
+                        break
+                    chunks.append(block)
+                    cur_off += len(block)
+                    remaining -= len(block)
+                return b"".join(chunks) if len(chunks) > 1 else (chunks[0] if chunks else b"")
+            assert fallback_file is not None
+            fallback_file.seek(offset)
+            return fallback_file.read(length)
+
+        async def _flush_db_parts(force: bool = False):
+            nonlocal last_db_flush
+            async with db_lock:
+                async with lock:
+                    if not pending_db_parts:
+                        return
+                    now = time.time()
+                    if not force and len(pending_db_parts) < 8 and (now - last_db_flush) < 2.0:
+                        return
+                    batch = list(pending_db_parts)
+                    pending_db_parts.clear()
+                    snap_parts = completed_parts_count
+                    snap_bytes = current_bytes
+                    last_db_flush = now
+                await db.record_parts_batch(self.task_id, batch, snap_parts, snap_bytes)
+
+        async def _send_part_req(req, assigned_slot: int):
+            sender = senders[assigned_slot] if assigned_slot not in dead_senders else None
+            if sender is None:
+                return await self._await_network(
+                    self.client(req),
+                    timeout=self.PART_UPLOAD_TIMEOUT,
+                    context=f"uploading part {req.file_part}"
+                )
+            try:
+                return await self._await_network(
+                    sender.send(req),
+                    timeout=self.PART_UPLOAD_TIMEOUT,
+                    context=f"uploading part {req.file_part} (socket #{assigned_slot + 1})"
+                )
+            except (ConnectionError, OSError, asyncio.TimeoutError, TimeoutError, errors.AuthKeyError) as sock_err:
+                if self.shutdown_event and self.shutdown_event.is_set():
+                    raise asyncio.CancelledError()
+                if self.cancel_event.is_set():
+                    raise UploadCancelledException("Upload cancelled by user.")
+                if self.pause_event and self.pause_event.is_set():
+                    raise UploadPausedException("Upload paused by user.")
+                dead_senders.add(assigned_slot)
+                logger.warning(
+                    f"Task {self.task_id}: Parallel socket #{assigned_slot + 1} dropped on part "
+                    f"{req.file_part} ({sock_err}); falling back to primary MTProto socket."
+                )
+                try:
+                    await asyncio.wait_for(sender.disconnect(), timeout=2.0)
+                except Exception:
+                    pass
+                return await self._await_network(
+                    self.client(req),
+                    timeout=self.PART_UPLOAD_TIMEOUT,
+                    context=f"uploading part {req.file_part} (primary fallback)"
+                )
+
+        async def upload_one(part_index: int, assigned_slot: int):
             if failed_event.is_set():
                 return
             if self.shutdown_event and self.shutdown_event.is_set():
@@ -302,9 +538,11 @@ class ResumableUploader:
             part_offset = part_index * chunk_size
             part_len = min(chunk_size, file_size - part_offset)
 
-            with open(file_path, "rb") as f:
-                f.seek(part_offset)
-                part_bytes = f.read(part_len)
+            if read_lock is not None:
+                async with read_lock:
+                    part_bytes = _read_chunk(part_offset, part_len)
+            else:
+                part_bytes = _read_chunk(part_offset, part_len)
 
             if len(part_bytes) != part_len:
                 failed_event.set()
@@ -312,137 +550,126 @@ class ResumableUploader:
                     f"Expected {part_len} bytes for part {part_index}, read {len(part_bytes)}"
                 )
 
-            async with semaphore:
-                if failed_event.is_set():
-                    return
-                if self.shutdown_event and self.shutdown_event.is_set():
-                    raise asyncio.CancelledError()
-                if self.cancel_event.is_set():
-                    raise UploadCancelledException("Upload cancelled by user.")
-                if self.pause_event and self.pause_event.is_set():
-                    raise UploadPausedException("Upload paused by user.")
-
-                try:
-                    if is_big:
-                        req = functions.upload.SaveBigFilePartRequest(
-                            file_id=file_id,
-                            file_part=part_index,
-                            file_total_parts=total_parts,
-                            bytes=part_bytes
-                        )
-                    else:
-                        req = functions.upload.SaveFilePartRequest(
-                            file_id=file_id,
-                            file_part=part_index,
-                            bytes=part_bytes
-                        )
-
-                    res = await self._await_network(
-                        self.client(req),
-                        timeout=self.PART_UPLOAD_TIMEOUT,
-                        context=f"uploading part {part_index}"
+            try:
+                if is_big:
+                    req = functions.upload.SaveBigFilePartRequest(
+                        file_id=file_id,
+                        file_part=part_index,
+                        file_total_parts=total_parts,
+                        bytes=part_bytes
                     )
-                    if not res:
-                        raise RuntimeError(f"SavePartRequest returned False for part {part_index}")
+                else:
+                    req = functions.upload.SaveFilePartRequest(
+                        file_id=file_id,
+                        file_part=part_index,
+                        bytes=part_bytes
+                    )
 
-                except errors.FloodWaitError as e:
-                    failed_event.set()
-                    logger.warning(f"FloodWait encountered: {e.seconds}s on task {self.task_id}")
-                    raise FloodWaitException(e.seconds)
-                except (errors.FilePartMissingError, errors.FilePartsInvalidError) as e:
-                    failed_event.set()
-                    logger.error(f"Parts invalid on Telegram: {e}")
-                    raise PartsExpiredException("Parts expired or invalid on Telegram DC.")
-                except asyncio.CancelledError:
-                    self._raise_for_control_state(f"uploading part {part_index}")
-                except Exception as e:
-                    failed_event.set()
-                    raise e
+                await rate_limiter.acquire(part_len)
+                res = await _send_part_req(req, assigned_slot)
+                if not res:
+                    raise RuntimeError(f"SavePartRequest returned False for part {part_index}")
 
-                await db.record_part_upload(self.task_id, part_index, part_len, time.time())
+            except errors.FloodWaitError as e:
+                failed_event.set()
+                logger.warning(f"FloodWait encountered: {e.seconds}s on task {self.task_id}")
+                raise FloodWaitException(e.seconds)
+            except (errors.FilePartMissingError, errors.FilePartsInvalidError) as e:
+                failed_event.set()
+                logger.error(f"Parts invalid on Telegram: {e}")
+                raise PartsExpiredException("Parts expired or invalid on Telegram DC.")
+            except asyncio.CancelledError:
+                self._raise_for_control_state(f"uploading part {part_index}")
+            except Exception as e:
+                failed_event.set()
+                raise e
 
-                async with lock:
-                    nonlocal current_bytes, completed_parts_count
-                    current_bytes = min(file_size, current_bytes + part_len)
-                    completed_parts_count = min(total_parts, completed_parts_count + 1)
-                    now = time.time()
-                    dt = now - self._last_time
-                    if dt >= 0.5:
-                        db_bytes = current_bytes - self._last_bytes
-                        self._current_speed = db_bytes / dt if dt > 0 else 0.0
-                        self._last_time = now
-                        self._last_bytes = current_bytes
+            now = time.time()
+            should_flush = False
+            async with lock:
+                nonlocal current_bytes, completed_parts_count
+                pending_db_parts.append((part_index, part_len, now))
+                current_bytes = min(file_size, current_bytes + part_len)
+                completed_parts_count = min(total_parts, completed_parts_count + 1)
+                if len(pending_db_parts) >= 8 or (now - last_db_flush) >= 2.0:
+                    should_flush = True
 
-                    eta = 0.0
-                    if self._current_speed > 0:
-                        eta = max(0.0, (file_size - current_bytes) / self._current_speed)
+                dt = now - self._last_time
+                if dt >= 0.5:
+                    db_bytes = current_bytes - self._last_bytes
+                    self._current_speed = db_bytes / dt if dt > 0 else 0.0
+                    self._last_time = now
+                    self._last_bytes = current_bytes
 
-                    if self.progress_callback:
-                        try:
-                            res = self.progress_callback({
-                                "task_id": self.task_id,
-                                "uploaded_bytes": current_bytes,
-                                "total_bytes": file_size,
-                                "completed_parts": completed_parts_count,
-                                "total_parts": total_parts,
-                                "speed": self._current_speed,
-                                "eta": eta,
-                                "percent": round((current_bytes / file_size) * 100, 2)
-                            })
-                            if asyncio.iscoroutine(res):
-                                await res
-                        except Exception as e:
-                            logger.debug(f"Progress callback error: {e}")
+                eta = 0.0
+                if self._current_speed > 0:
+                    eta = max(0.0, (file_size - current_bytes) / self._current_speed)
 
-        tasks = [asyncio.create_task(upload_part(p)) for p in part_indices]
+                if self.progress_callback:
+                    try:
+                        res = self.progress_callback({
+                            "task_id": self.task_id,
+                            "uploaded_bytes": current_bytes,
+                            "total_bytes": file_size,
+                            "completed_parts": completed_parts_count,
+                            "total_parts": total_parts,
+                            "speed": self._current_speed,
+                            "eta": eta,
+                            "percent": round((current_bytes / file_size) * 100, 2)
+                        })
+                        if asyncio.iscoroutine(res):
+                            await res
+                    except Exception as e:
+                        logger.debug(f"Progress callback error: {e}")
+
+            if should_flush:
+                await _flush_db_parts(force=False)
+
+        async def worker(worker_idx: int):
+            assigned_slot = worker_idx % len(senders)
+            while not failed_event.is_set():
+                part_index = next(part_iter, None)
+                if part_index is None:
+                    break
+                await upload_one(part_index, assigned_slot)
+
+        workers = [asyncio.create_task(worker(i)) for i in range(worker_count)]
         try:
-            await asyncio.gather(*tasks)
+            await asyncio.gather(*workers)
         except BaseException as e:
             failed_event.set()
-            for t in tasks:
-                if not t.done():
-                    t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            for w in workers:
+                if not w.done():
+                    w.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            try:
+                await asyncio.shield(_flush_db_parts(force=True))
+            except Exception:
+                pass
             if isinstance(e, asyncio.CancelledError):
                 self._raise_for_control_state("chunked upload")
             raise
-
-    async def resolve_entity(self, target: Any) -> Any:
-        if not target:
-            raise ValueError("Target destination chat is required.")
-
-        target_str = str(target).strip()
-
-        if target_str in ("me", "self", "Saved Messages"):
-            return await self.client.get_input_entity("me")
-
-        # 1. Try direct integer ID (handles -100..., -1001234567890, or positive user IDs)
-        try:
-            int_id = int(target_str)
-            return await self.client.get_input_entity(int_id)
-        except (ValueError, TypeError):
-            pass
-
-        # 2. Try direct Telegram username if it starts with @ or is a single word
-        if target_str.startswith("@") or (" " not in target_str and target_str.isalnum()):
+        else:
             try:
-                return await self.client.get_input_entity(target_str)
+                await asyncio.shield(_flush_db_parts(force=True))
             except Exception:
                 pass
+        finally:
+            try:
+                await asyncio.shield(self._close_extra_senders(extra_senders))
+            except Exception:
+                pass
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if fallback_file is not None:
+                try:
+                    fallback_file.close()
+                except OSError:
+                    pass
 
-        # 3. Match against known bot dialogs / groups by title
-        try:
-            from .telegram_client import telegram_manager
-            dialogs = await telegram_manager.get_dialogs()
-            norm_target = "".join(c for c in target_str.lower() if c.isalnum())
-            for d in dialogs:
-                d_title = d.get("title", "")
-                norm_title = "".join(c for c in d_title.lower() if c.isalnum())
-                if norm_target and (norm_target in norm_title or norm_title in norm_target):
-                    logger.info(f"Resolved target title '{target_str}' to dialog ID {d['id']} ('{d_title}')")
-                    return await self.client.get_input_entity(int(d["id"]))
-        except Exception as e:
-            logger.warning(f"Dialog title matching failed for '{target_str}': {e}")
-
-        # 4. Final fallback to Telethon entity resolver
-        return await self.client.get_input_entity(target_str)
+    async def resolve_entity(self, target: Any) -> Any:
+        from .telegram_client import telegram_manager
+        return await telegram_manager.resolve_entity_for_client(self.client, target)

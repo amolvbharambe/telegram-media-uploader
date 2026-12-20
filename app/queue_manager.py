@@ -3,11 +3,13 @@ import time
 import random
 import asyncio
 import logging
+from pathlib import Path
 from typing import Dict, Any, Optional, Set, Callable
 
 from telethon import helpers
-from . import db
-from .config import load_config
+from . import db, reports
+from .config import load_config, save_config
+from .rate_limiter import rate_limiter
 from .telegram_client import telegram_manager
 from .resumable_uploader import (
     ResumableUploader,
@@ -51,6 +53,31 @@ class QueueManager:
         # In-flight task control handles: task_id -> {cancel_event, pause_event, upload_task}
         self._active_tasks: Dict[int, Dict[str, Any]] = {}
         self._is_running = False
+        self._queue_paused = bool(load_config().get("queue_paused", False))
+        self._cloud_sync_task: Optional[asyncio.Task] = None
+        self._cloud_sync_pending = False
+
+    def _schedule_cloud_sync(self):
+        cfg = load_config()
+        if not (cfg.get("sync_channel_id") or "").strip() or not (cfg.get("bot_token") or "").strip():
+            return
+        self._cloud_sync_pending = True
+        if self._cloud_sync_task and not self._cloud_sync_task.done():
+            return
+
+        async def _run():
+            while self._cloud_sync_pending:
+                self._cloud_sync_pending = False
+                try:
+                    await telegram_manager.sync_with_cloud()
+                except Exception as e:
+                    logger.debug(f"Background cloud sync skipped: {e}")
+
+        self._cloud_sync_task = asyncio.create_task(_run())
+
+    @property
+    def is_queue_paused(self) -> bool:
+        return self._queue_paused
 
     def ensure_worker_alive(self):
         """Restarts the background queue worker if it stopped unexpectedly while not shutting down."""
@@ -62,6 +89,9 @@ class QueueManager:
 
     async def start(self):
         """Starts the background queue processor worker."""
+        cfg = load_config()
+        self._queue_paused = bool(cfg.get("queue_paused", False))
+        rate_limiter.set_limit_mbps(float(cfg.get("speed_limit_mbps", 0.0)))
         if self._is_running and self._worker_task and not self._worker_task.done():
             return
         self._is_running = True
@@ -151,7 +181,7 @@ class QueueManager:
         """Handles upload errors with clean network reconnection and persistent retry backoff."""
         logger.error(f"Error on task #{task_id}: {e}", exc_info=True)
         current_task = await db.get_task(task_id)
-        if not current_task:
+        if not current_task or current_task.get("status") in ("paused", "cancelled"):
             return
 
         is_net_err = _is_network_error(e)
@@ -198,34 +228,205 @@ class QueueManager:
                 "error": f"Exceeded max retries: {str(e)}"
             })
 
-    async def _worker_loop(self):
-        """Continuous background worker loop that processes pending and retrying uploads."""
+    def set_speed_limit_mbps(self, mbps: float) -> float:
+        """Applies a live QoS upload speed cap (MB/s, 0 = unlimited) across active uploads."""
+        clean = max(0.0, float(mbps or 0.0))
+        rate_limiter.set_limit_mbps(clean)
+        save_config({"speed_limit_mbps": clean})
+        return clean
+
+    async def _write_session_report_safe(self, session_id: Optional[str]):
+        if not session_id:
+            return
+        try:
+            tasks = await db.get_tasks_by_session(session_id)
+            if tasks:
+                await asyncio.to_thread(reports.write_session_report, session_id, tasks)
+        except Exception as e:
+            logger.debug(f"Session report update skipped for {session_id}: {e}")
+
+    async def _process_single_task(
+        self,
+        runnable_task: Dict[str, Any],
+        client,
+        cancel_event: asyncio.Event,
+        pause_event: asyncio.Event,
+    ):
+        task_id = runnable_task["id"]
+        session_id = runnable_task.get("session_id")
         cfg = load_config()
         base_delay = float(cfg.get("retry_base_delay", 2.0))
         max_delay = float(cfg.get("retry_max_delay", 60.0))
 
+        async def _before_send_gate():
+            announced = False
+            while True:
+                if self._stop_event.is_set():
+                    raise asyncio.CancelledError()
+                if cancel_event.is_set():
+                    raise UploadCancelledException("Upload cancelled by user.")
+                if pause_event.is_set():
+                    raise UploadPausedException("Upload paused by user.")
+                live_cfg = load_config()
+                if not bool(live_cfg.get("strict_delivery_order", True)):
+                    return
+                fresh = await db.get_task(task_id)
+                if not fresh or fresh.get("status") in ("paused", "cancelled"):
+                    raise UploadCancelledException("Upload stopped before delivery.")
+                if int(fresh.get("skip_order_hold") or 0) == 1:
+                    return
+                blocked = await db.has_earlier_blocking_task(fresh)
+                if not blocked:
+                    return
+                if not announced:
+                    announced = True
+                    await self.broadcast("status_update", {
+                        "message": f"⏳ Holding delivery of '{fresh['file_name']}' to preserve exact Telegram order..."
+                    })
+                await asyncio.sleep(0.4)
+
+        try:
+            logger.info(f"Processing task #{task_id}: {runnable_task['file_name']} (Status: {runnable_task['status']})")
+            await db.update_task_status(task_id, status="uploading", clear_error=True)
+            await self.broadcast("task_started", {"task_id": task_id, "task": runnable_task})
+
+            async def progress_cb(info: Dict[str, Any]):
+                await self.broadcast("progress", info)
+
+            uploader = ResumableUploader(
+                client=client,
+                task_id=task_id,
+                progress_callback=progress_cb,
+                cancel_event=cancel_event,
+                pause_event=pause_event,
+                shutdown_event=self._stop_event,
+                max_concurrent=int(cfg.get("max_concurrent_chunks", 4)),
+                parallel_sockets=max(1, min(4, int(cfg.get("parallel_mtproto_sockets", 3)))),
+                include_filename_in_caption=bool(cfg.get("include_filename_in_caption", True)),
+                before_send_gate=_before_send_gate,
+            )
+
+            upload_task = asyncio.create_task(uploader.upload())
+            if task_id in self._active_tasks:
+                self._active_tasks[task_id]["upload_task"] = upload_task
+            try:
+                message_id = await upload_task
+            except asyncio.CancelledError:
+                if self._stop_event.is_set():
+                    raise
+                if cancel_event.is_set():
+                    raise UploadCancelledException("Upload cancelled by user.")
+                if pause_event.is_set():
+                    raise UploadPausedException("Upload paused by user.")
+                raise ConnectionError("Upload interrupted by connection reset")
+
+            completed_task = await db.get_task(task_id)
+            await self.broadcast("task_completed", {
+                "task_id": task_id,
+                "message_id": message_id,
+                "task": completed_task
+            })
+            logger.info(f"Task #{task_id} completed successfully (Msg ID: {message_id})")
+            self._schedule_cloud_sync()
+            await self._write_session_report_safe(session_id)
+
+            # Auto-clear per-task temporary upload/split/thumbnail cache (never deletes external source files)
+            await self._cleanup_finished_task_cache(
+                file_path=runnable_task.get("file_path", ""),
+                thumb_path=getattr(uploader, "last_thumb_path", None),
+                auto_clear_cache=bool(cfg.get("auto_clear_task_cache", True)),
+                auto_delete_local=bool(cfg.get("auto_delete_local_on_finish", False)),
+            )
+
+        except FloodWaitException as e:
+            wait_sec = e.seconds + 2
+            logger.warning(f"Task #{task_id} FloodWait: waiting {wait_sec}s before auto-resume")
+            next_retry = time.time() + wait_sec
+            await db.increment_task_retry(task_id, f"FloodWait: resuming in {wait_sec}s", next_retry)
+            await self.broadcast("task_retrying", {
+                "task_id": task_id,
+                "error": f"Telegram rate limit: resuming in {wait_sec}s",
+                "retry_in": wait_sec
+            })
+            await self._write_session_report_safe(session_id)
+
+        except PartsExpiredException:
+            logger.warning(f"Task #{task_id} remote parts expired. Regenerating file ID and resuming...")
+            new_file_id = helpers.generate_random_long()
+            await db.reset_task_parts(task_id, new_file_id)
+            next_retry = time.time() + 1.0
+            await db.increment_task_retry(task_id, "Parts expired on DC. Automatically restarting...", next_retry)
+            await self.broadcast("task_retrying", {
+                "task_id": task_id,
+                "error": "Telegram parts expired. Automatically re-uploading...",
+                "retry_in": 1.0
+            })
+            await self._write_session_report_safe(session_id)
+
+        except UploadCancelledException:
+            logger.info(f"Task #{task_id} was cancelled by user.")
+            await db.update_task_status(task_id, status="cancelled", error_message="Cancelled by user")
+            await self.broadcast("task_cancelled", {"task_id": task_id})
+            await self._write_session_report_safe(session_id)
+
+        except UploadPausedException:
+            logger.info(f"Task #{task_id} was paused by user.")
+            await db.update_task_status(task_id, status="paused")
+            await self.broadcast("task_paused", {"task_id": task_id})
+            await self._write_session_report_safe(session_id)
+
+        except Exception as e:
+            await self._handle_task_failure(task_id, e, base_delay, max_delay)
+            await self._write_session_report_safe(session_id)
+
+        finally:
+            self._active_tasks.pop(task_id, None)
+            self._wakeup_event.set()
+
+    async def _worker_loop(self):
+        """Continuous background worker loop supporting 1-4 simultaneous files & strict delivery order."""
         logger.info("Queue worker loop initialized. Checking for resumable tasks...")
 
         while not self._stop_event.is_set():
             try:
-                # 1. Fetch pending, interrupted, or ready-to-retry tasks
+                if self._queue_paused:
+                    await self._wait_or_wakeup(3.0)
+                    continue
+
+                cfg = load_config()
+                max_files = max(1, min(4, int(cfg.get("max_simultaneous_files", 1))))
+                strict_order = bool(cfg.get("strict_delivery_order", True))
+
+                if len(self._active_tasks) >= max_files:
+                    await self._wait_or_wakeup(1.0)
+                    continue
+
+                # 1. Fetch pending, interrupted, or ready-to-retry tasks in strict order
                 tasks = await db.get_pending_or_resumable_tasks()
                 now = time.time()
-                runnable_task = None
+                runnable_tasks = []
+                slots_free = max_files - len(self._active_tasks)
 
                 for t in tasks:
+                    tid = t["id"]
+                    if tid in self._active_tasks:
+                        continue
                     status = t["status"]
                     if status == "retrying":
                         next_retry = t.get("next_retry_at") or 0
-                        if now >= next_retry:
-                            runnable_task = t
-                            break
+                        if now < next_retry:
+                            # In single-file strict order mode, wait on this failed file unless user clicks Skip Hold
+                            if strict_order and max_files == 1 and int(t.get("skip_order_hold") or 0) == 0:
+                                break
+                            continue
+                        runnable_tasks.append(t)
                     elif status in ("queued", "uploading"):
-                        runnable_task = t
+                        runnable_tasks.append(t)
+                    if len(runnable_tasks) >= slots_free:
                         break
 
-                if not runnable_task:
-                    await self._wait_or_wakeup(3.0)
+                if not runnable_tasks:
+                    await self._wait_or_wakeup(1.5 if self._active_tasks else 3.0)
                     continue
 
                 # 2. Check if Telegram client is connected and ready
@@ -238,103 +439,22 @@ class QueueManager:
                     await self._wait_or_wakeup(3.0)
                     continue
 
-                # 3. Process the task
-                task_id = runnable_task["id"]
-                logger.info(f"Processing task #{task_id}: {runnable_task['file_name']} (Status: {runnable_task['status']})")
+                # 3. Launch task(s) up to max_simultaneous_files
+                for runnable_task in runnable_tasks:
+                    task_id = runnable_task["id"]
+                    cancel_event = asyncio.Event()
+                    pause_event = asyncio.Event()
+                    runner = asyncio.create_task(
+                        self._process_single_task(runnable_task, client, cancel_event, pause_event)
+                    )
+                    self._active_tasks[task_id] = {
+                        "cancel_event": cancel_event,
+                        "pause_event": pause_event,
+                        "upload_task": None,
+                        "runner": runner,
+                    }
 
-                cancel_event = asyncio.Event()
-                pause_event = asyncio.Event()
-                self._active_tasks[task_id] = {
-                    "cancel_event": cancel_event,
-                    "pause_event": pause_event,
-                    "upload_task": None
-                }
-
-                await db.update_task_status(task_id, status="uploading", clear_error=True)
-                await self.broadcast("task_started", {"task_id": task_id, "task": runnable_task})
-
-                async def progress_cb(info: Dict[str, Any]):
-                    await self.broadcast("progress", info)
-
-                uploader = ResumableUploader(
-                    client=client,
-                    task_id=task_id,
-                    progress_callback=progress_cb,
-                    cancel_event=cancel_event,
-                    pause_event=pause_event,
-                    shutdown_event=self._stop_event,
-                    max_concurrent=int(cfg.get("max_concurrent_chunks", 3))
-                )
-
-                try:
-                    upload_task = asyncio.create_task(uploader.upload())
-                    self._active_tasks[task_id]["upload_task"] = upload_task
-                    try:
-                        message_id = await upload_task
-                    except asyncio.CancelledError:
-                        if self._stop_event.is_set():
-                            raise
-                        if cancel_event.is_set():
-                            raise UploadCancelledException("Upload cancelled by user.")
-                        if pause_event.is_set():
-                            raise UploadPausedException("Upload paused by user.")
-                        raise ConnectionError("Upload interrupted by connection reset")
-
-                    completed_task = await db.get_task(task_id)
-                    await self.broadcast("task_completed", {
-                        "task_id": task_id,
-                        "message_id": message_id,
-                        "task": completed_task
-                    })
-                    logger.info(f"Task #{task_id} completed successfully (Msg ID: {message_id})")
-
-                    # Check auto-delete local file if configured
-                    if cfg.get("auto_delete_local_on_finish") and os.path.exists(runnable_task["file_path"]):
-                        from .config import UPLOADS_DIR
-                        if str(UPLOADS_DIR) in runnable_task["file_path"]:
-                            try:
-                                os.remove(runnable_task["file_path"])
-                            except Exception as e:
-                                logger.warning(f"Failed to auto-delete {runnable_task['file_path']}: {e}")
-
-                except FloodWaitException as e:
-                    wait_sec = e.seconds + 2
-                    logger.warning(f"Task #{task_id} FloodWait: waiting {wait_sec}s before auto-resume")
-                    next_retry = time.time() + wait_sec
-                    await db.increment_task_retry(task_id, f"FloodWait: resuming in {wait_sec}s", next_retry)
-                    await self.broadcast("task_retrying", {
-                        "task_id": task_id,
-                        "error": f"Telegram rate limit: resuming in {wait_sec}s",
-                        "retry_in": wait_sec
-                    })
-
-                except PartsExpiredException:
-                    logger.warning(f"Task #{task_id} remote parts expired. Regenerating file ID and resuming...")
-                    new_file_id = helpers.generate_random_long()
-                    await db.reset_task_parts(task_id, new_file_id)
-                    next_retry = time.time() + 1.0
-                    await db.increment_task_retry(task_id, "Parts expired on DC. Automatically restarting...", next_retry)
-                    await self.broadcast("task_retrying", {
-                        "task_id": task_id,
-                        "error": "Telegram parts expired. Automatically re-uploading...",
-                        "retry_in": 1.0
-                    })
-
-                except UploadCancelledException:
-                    logger.info(f"Task #{task_id} was cancelled by user.")
-                    await db.update_task_status(task_id, status="cancelled", error_message="Cancelled by user")
-                    await self.broadcast("task_cancelled", {"task_id": task_id})
-
-                except UploadPausedException:
-                    logger.info(f"Task #{task_id} was paused by user.")
-                    await db.update_task_status(task_id, status="paused")
-                    await self.broadcast("task_paused", {"task_id": task_id})
-
-                except Exception as e:
-                    await self._handle_task_failure(task_id, e, base_delay, max_delay)
-
-                finally:
-                    self._active_tasks.pop(task_id, None)
+                await self._wait_or_wakeup(1.0)
 
             except asyncio.CancelledError:
                 if self._stop_event.is_set():
@@ -342,8 +462,19 @@ class QueueManager:
                 logger.warning("Queue worker loop caught unexpected CancelledError; staying alive...")
                 await asyncio.sleep(1.0)
             except Exception as loop_err:
+                err_str = str(loop_err)
                 logger.error(f"Unexpected error in queue worker loop: {loop_err}", exc_info=True)
-                await asyncio.sleep(2.0)
+                is_disk_error = "disk I/O" in err_str or "No space left" in err_str or "disk full" in err_str.lower()
+                backoff = 10.0 if is_disk_error else 2.0
+                if is_disk_error:
+                    try:
+                        await self.broadcast("status_update", {
+                            "message": f"⚠️ Disk I/O error — disk may be full. Free up space and the queue will retry automatically in {int(backoff)}s.",
+                            "error": err_str,
+                        })
+                    except Exception:
+                        pass
+                await asyncio.sleep(backoff)
 
     def _signal_inflight(self, task_id: int, event_key: str):
         """Sets pause or cancel flag on an active task and cancels any hung network await immediately."""
@@ -355,20 +486,95 @@ class QueueManager:
         if upload_task and not upload_task.done():
             upload_task.cancel()
 
+    async def _cleanup_finished_task_cache(
+        self,
+        file_path: str,
+        thumb_path: Optional[str],
+        auto_clear_cache: bool,
+        auto_delete_local: bool,
+    ):
+        """Deletes temporary staged uploads, empty split dirs, and task thumbnails on finish."""
+        if not auto_clear_cache and not auto_delete_local:
+            return
+        from .config import UPLOADS_DIR, THUMBS_DIR
+
+        protected_paths = await db.get_protected_upload_paths()
+
+        if file_path:
+            try:
+                fp = Path(file_path).resolve()
+                uploads_root = UPLOADS_DIR.resolve()
+                if fp.is_relative_to(uploads_root) and str(fp) not in protected_paths:
+                    if fp.exists():
+                        fp.unlink()
+                    # Also remove any lingering .faststart.* temp copy inside UPLOADS_DIR
+                    fs_temp = Path(f"{fp}.faststart{fp.suffix.lower()}")
+                    if fs_temp.is_relative_to(uploads_root) and fs_temp.exists():
+                        fs_temp.unlink(missing_ok=True)
+                    parent = fp.parent
+                    if parent != uploads_root and parent.is_relative_to(uploads_root):
+                        try:
+                            parent.rmdir()
+                        except OSError:
+                            pass
+            except Exception as e:
+                logger.warning(f"Failed to auto-clear staged file {file_path}: {e}")
+
+        if auto_clear_cache and thumb_path:
+            try:
+                tp = Path(thumb_path).resolve()
+                thumbs_root = THUMBS_DIR.resolve()
+                if tp.is_relative_to(thumbs_root) and tp.exists():
+                    active_stems = {Path(p).stem for p in protected_paths}
+                    src_stem = Path(file_path).stem if file_path else ""
+                    if not src_stem or src_stem not in active_stems:
+                        tp.unlink()
+            except Exception as e:
+                logger.warning(f"Failed to auto-clear thumbnail {thumb_path}: {e}")
+
     async def pause_task(self, task_id: int):
         self._signal_inflight(task_id, "pause_event")
-        await db.update_task_status(task_id, status="paused")
+        await db.update_task_status(task_id, status="paused", clear_error=True)
         self.ensure_worker_alive()
         await self.broadcast("task_paused", {"task_id": task_id})
 
     async def resume_task(self, task_id: int):
+        if self._queue_paused:
+            self._queue_paused = False
+            save_config({"queue_paused": False})
         await db.update_task_status(
             task_id, status="queued", next_retry_at=0, clear_error=True, reset_retry=True
         )
         self.trigger()
         await self.broadcast("task_resumed", {"task_id": task_id})
 
+    async def pause_all(self) -> int:
+        """Pauses the queue and all uploading/queued/retrying tasks persistently."""
+        self._queue_paused = True
+        save_config({"queue_paused": True})
+        for tid in list(self._active_tasks.keys()):
+            self._signal_inflight(tid, "pause_event")
+        paused_count = await db.pause_all_active_tasks()
+        self.ensure_worker_alive()
+        self._wakeup_event.set()
+        await self.broadcast("queue_paused", {"queue_paused": True, "paused_count": paused_count})
+        logger.info(f"Global queue paused ({paused_count} task(s) paused).")
+        return paused_count
+
+    async def resume_all(self) -> int:
+        """Unpauses the queue and resumes all paused tasks from their last saved chunks."""
+        self._queue_paused = False
+        save_config({"queue_paused": False})
+        resumed_count = await db.resume_all_paused_tasks()
+        self.trigger()
+        await self.broadcast("queue_resumed", {"queue_paused": False, "resumed_count": resumed_count})
+        logger.info(f"Global queue resumed ({resumed_count} task(s) re-queued).")
+        return resumed_count
+
     async def retry_task_now(self, task_id: int):
+        if self._queue_paused:
+            self._queue_paused = False
+            save_config({"queue_paused": False})
         await db.update_task_status(
             task_id, status="queued", next_retry_at=0, clear_error=True, reset_retry=True
         )
@@ -377,8 +583,40 @@ class QueueManager:
 
     async def cancel_task(self, task_id: int):
         self._signal_inflight(task_id, "cancel_event")
+        task = await db.get_task(task_id)
         await db.update_task_status(task_id, status="cancelled", error_message="Cancelled by user")
+        if task:
+            await self._write_session_report_safe(task.get("session_id"))
         self.ensure_worker_alive()
         await self.broadcast("task_cancelled", {"task_id": task_id})
+
+    async def cancel_queued(self) -> int:
+        """Cancels all queued and waiting-to-retry tasks without touching active uploading task or originals."""
+        cancelled_rows = await db.cancel_queued_tasks()
+        from .config import UPLOADS_DIR
+        uploads_root = UPLOADS_DIR.resolve()
+        sessions_seen = set()
+        for row in cancelled_rows:
+            if row.get("session_id"):
+                sessions_seen.add(row["session_id"])
+            fp_raw = row.get("file_path") or ""
+            if fp_raw:
+                try:
+                    fp = Path(fp_raw).resolve()
+                    if fp.exists() and fp.is_relative_to(uploads_root):
+                        fp.unlink()
+                except Exception:
+                    pass
+        for sid in sessions_seen:
+            await self._write_session_report_safe(sid)
+        self._wakeup_event.set()
+        await self.broadcast("queue_cancelled_queued", {"cancelled_count": len(cancelled_rows)})
+        return len(cancelled_rows)
+
+    async def skip_order_hold(self, task_id: int) -> bool:
+        ok = await db.set_skip_order_hold(task_id, True)
+        self._wakeup_event.set()
+        await self.broadcast("task_order_skipped", {"task_id": task_id})
+        return ok
 
 queue_manager = QueueManager()

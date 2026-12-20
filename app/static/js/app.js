@@ -6,15 +6,288 @@ let wsReconnectTimer = null;
 let scanDebounceTimer = null;
 let duplicateCheckDebounceTimer = null;
 let duplicateMatches = {};
+let lastKnownAuthorized = null;
+let isQueuePaused = false;
+let splitLimitBytes = 1900 * 1024 * 1024;
+let queueDateFilter = "all";
+let queueStatusFilter = "all";
+let queueViewMode = localStorage.getItem("tg_queue_view_mode") || "cards";
+let activeDockVisible = localStorage.getItem("tg_active_dock_visible") !== "false";
+let lastDestinationSaved = "";
 
 // Initialization
 function initApp() {
+  initThemeMode();
+  initTopBarPin();
+  initActiveDock();
+  initReminderPrefs();
+  initUploadSortOrder();
+  restoreSavedDestination();
+  initQueueViewToggle();
   setupDropzone();
   checkStatus();
   fetchTasks();
   fetchDialogs();
   loadCacheStats();
   connectWebSocket();
+  setInterval(checkDailyReminder, 30000);
+}
+
+function initThemeMode() {
+  const saved = localStorage.getItem("tg_theme_mode") || "dark";
+  applyThemeMode(saved, false);
+}
+
+function applyThemeMode(mode, notify = true) {
+  const clean = ["dark", "amoled", "light", "system"].includes(mode) ? mode : "dark";
+  document.documentElement.setAttribute("data-theme", clean);
+  localStorage.setItem("tg_theme_mode", clean);
+  const sel = document.getElementById("setting-theme-mode");
+  if (sel && sel.value !== clean) sel.value = clean;
+  if (notify) {
+    const names = { dark: "Dark", amoled: "AMOLED True Black (#000000)", light: "Light", system: "Follow System" };
+    showToast(`Theme switched to ${names[clean]}.`, "info");
+  }
+}
+
+function initActiveDock() {
+  setActiveDockVisible(activeDockVisible, false);
+}
+
+function toggleActiveDock() {
+  setActiveDockVisible(!activeDockVisible, true);
+}
+
+function setActiveDockVisible(visible, notify = true) {
+  activeDockVisible = Boolean(visible);
+  localStorage.setItem("tg_active_dock_visible", String(activeDockVisible));
+  const btn = document.getElementById("btn-toggle-active-dock");
+  if (btn) {
+    btn.classList.toggle("is-pinned", activeDockVisible);
+    btn.innerText = activeDockVisible ? "👁 Active On" : "👁 Active Off";
+  }
+  const box = document.getElementById("setting-active-dock-toggle");
+  if (box) box.checked = activeDockVisible;
+  renderActiveUploadDock();
+  if (notify) {
+    showToast(activeDockVisible ? "Active upload bar stays visible across all tabs." : "Active upload bar hidden.", "info");
+  }
+}
+
+function renderActiveUploadDock() {
+  const dock = document.getElementById("active-upload-dock");
+  if (!dock) return;
+  if (!activeDockVisible) {
+    dock.style.display = "none";
+    dock.innerHTML = "";
+    return;
+  }
+  const uploading = (currentTasks || []).filter(t => t.status === "uploading");
+  if (uploading.length === 0) {
+    dock.style.display = "none";
+    dock.innerHTML = "";
+    return;
+  }
+  dock.style.display = "flex";
+  dock.innerHTML = uploading.map(t => {
+    const pct = t.file_size > 0 ? Math.min(100, Math.round((t.bytes_uploaded / t.file_size) * 100)) : 0;
+    return `
+      <div class="active-dock-row" id="dock-row-${t.id}">
+        <div class="active-dock-top">
+          <span class="active-dock-name">📌 ${escapeHtml(t.file_name)}</span>
+          <span id="dock-meta-${t.id}" style="font-size:0.72rem;color:var(--text-secondary);white-space:nowrap;">${pct}% • ${formatBytes(t.bytes_uploaded)}/${formatBytes(t.file_size)}</span>
+          <button type="button" class="btn btn-secondary btn-sm" style="padding:2px 7px;font-size:0.7rem;" onclick="pauseTask(${t.id})">⏸ Pause</button>
+          <button type="button" class="btn btn-danger btn-sm" style="padding:2px 7px;font-size:0.7rem;" onclick="deleteTask(${t.id})">✕</button>
+        </div>
+        <div class="active-dock-bar">
+          <div id="dock-bar-${t.id}" class="active-dock-fill" style="width:${pct}%;"></div>
+        </div>
+      </div>`;
+  }).join("");
+}
+
+function initReminderPrefs() {
+  const enabled = localStorage.getItem("tg_reminder_enabled") === "true";
+  const timeVal = localStorage.getItem("tg_reminder_time") || "21:00";
+  const cb = document.getElementById("setting-reminder-enabled");
+  const ti = document.getElementById("setting-reminder-time");
+  if (cb) cb.checked = enabled;
+  if (ti) ti.value = timeVal;
+}
+
+function saveReminderPrefs() {
+  const enabled = Boolean(document.getElementById("setting-reminder-enabled")?.checked);
+  const timeVal = document.getElementById("setting-reminder-time")?.value || "21:00";
+  localStorage.setItem("tg_reminder_enabled", String(enabled));
+  localStorage.setItem("tg_reminder_time", timeVal);
+  if (enabled && "Notification" in window && Notification.permission === "default") {
+    Notification.requestPermission().catch(() => {});
+  }
+  showToast(enabled ? `Daily status reminder set for ${timeVal}.` : "Daily status reminder turned off.", "info");
+}
+
+function checkDailyReminder() {
+  if (localStorage.getItem("tg_reminder_enabled") !== "true") return;
+  const target = localStorage.getItem("tg_reminder_time") || "21:00";
+  const now = new Date();
+  const hhmm = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+  const todayKey = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`;
+  if (hhmm !== target || localStorage.getItem("tg_reminder_last_day") === todayKey) return;
+  localStorage.setItem("tg_reminder_last_day", todayKey);
+  const done = currentTasks.filter(t => t.status === "completed").length;
+  const active = currentTasks.filter(t => _isTaskActiveStatus(t.status)).length;
+  const failed = currentTasks.filter(t => t.status === "failed").length;
+  const msg = `Daily Summary: ${done} done • ${active} active • ${failed} failed.`;
+  if ("Notification" in window && Notification.permission === "granted") {
+    try { new Notification("Telegram Media Uploader", { body: msg }); } catch (_) {}
+  }
+  showToast(msg, "info");
+}
+
+const HELP_TOPICS = {
+  select_media: {
+    title: "Select Media or Folder",
+    body: "<strong>What it does:</strong> Pick multiple files, drag entire folders, or scan a local disk path without browser copying.<br><strong>Safe tip:</strong> Your original files on disk are never deleted or modified."
+  },
+  sort_order: {
+    title: "Upload Sequence (Sort Order)",
+    body: "<strong>What it does:</strong> Sorts selected files and scanned folders <em>before</em> adding them to the Queue (Chronological Date, natural A–Z, Size, or As Added).<br><strong>Tip:</strong> Sequence numbers (#1, #2, #3...) match the exact upload order in Telegram."
+  },
+  queue_qos: {
+    title: "Upload Queue, QoS & Reports",
+    body: "<strong>QoS:</strong> Cap upload speed live mid-upload (e.g. 2 MB/s) when other apps need bandwidth — set back to Unlimited anytime.<br><strong>Cancel Queued:</strong> Safely cancels waiting items only.<br><strong>Reports:</strong> Downloads .txt, .csv, and .json summaries of completed, failed, cancelled, and retried files."
+  },
+  themes: {
+    title: "Appearance Themes",
+    body: "<strong>AMOLED True Black (#000000):</strong> Saves OLED battery and eliminates glow in dark rooms.<br><strong>Dark / Light / System:</strong> Instantly changes colors across the entire dashboard."
+  },
+  reminders: {
+    title: "Daily Status Reminder",
+    body: "<strong>What it does:</strong> Pops up a once-a-day summary (completed, active, failed counts) at your chosen local time while the app/dashboard is open."
+  },
+  about_rules: {
+    title: "About, Tips & Standards",
+    body: "<strong>Includes:</strong> Live Version + Build, creator attribution loaded from your local developer profile, Recent Changes, Version History, Tips &amp; Tricks, and plain-English ? Help."
+  }
+};
+
+function openHelp(topicKey) {
+  const modal = document.getElementById("help-modal");
+  const titleEl = document.getElementById("help-modal-title");
+  const bodyEl = document.getElementById("help-modal-body");
+  if (!modal || !titleEl || !bodyEl) return;
+  const info = HELP_TOPICS[topicKey] || { title: "Help", body: "No additional help entry for this topic yet." };
+  titleEl.innerText = `❓ ${info.title}`;
+  bodyEl.innerHTML = info.body;
+  modal.style.display = "flex";
+}
+
+function closeHelp() {
+  const modal = document.getElementById("help-modal");
+  if (modal) modal.style.display = "none";
+}
+
+function restoreSavedDestination(serverChat = "", serverTitle = "") {
+  const savedChat = (localStorage.getItem("tg_default_target_chat") || serverChat || "").trim();
+  const savedTitle = (localStorage.getItem("tg_default_chat_title") || serverTitle || "").trim();
+  const targetInput = document.getElementById("target-chat-input");
+  const select = document.getElementById("dialog-select");
+  if (savedChat && targetInput && !targetInput.value.trim()) {
+    targetInput.value = savedChat;
+    lastDestinationSaved = savedChat;
+  }
+  if (savedChat && select && select.options.length > 1) {
+    const matchIdx = Array.from(select.options).findIndex(o => String(o.value) === savedChat);
+    if (matchIdx > 0) select.selectedIndex = matchIdx;
+  }
+  if (savedChat && !localStorage.getItem("tg_default_target_chat")) {
+    localStorage.setItem("tg_default_target_chat", savedChat);
+    if (savedTitle) localStorage.setItem("tg_default_chat_title", savedTitle);
+  }
+}
+
+function persistSelectedDestination(targetChat, chatTitle = "") {
+  const cleanChat = String(targetChat || "").trim();
+  if (!cleanChat) return;
+  localStorage.setItem("tg_default_target_chat", cleanChat);
+  if (chatTitle) localStorage.setItem("tg_default_chat_title", String(chatTitle).trim());
+  if (cleanChat !== lastDestinationSaved) {
+    lastDestinationSaved = cleanChat;
+    fetch("/api/preferences/destination", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target_chat: cleanChat, chat_title: String(chatTitle || "").trim() })
+    }).catch(() => {});
+  }
+}
+
+function getUploadSortOrder() {
+  const el = document.getElementById("upload-sort-select");
+  return el ? (el.value || "selected") : "selected";
+}
+
+function initUploadSortOrder() {
+  const el = document.getElementById("upload-sort-select");
+  if (!el) return;
+  const saved = localStorage.getItem("tg_upload_sort_order");
+  if (saved && [...el.options].some(o => o.value === saved)) {
+    el.value = saved;
+  }
+}
+
+function handleUploadSortChanged() {
+  const order = getUploadSortOrder();
+  localStorage.setItem("tg_upload_sort_order", order);
+  renderSelectedFiles();
+  const localInput = document.getElementById("local-path-input");
+  if (localInput && localInput.value.trim()) {
+    scanLocalPath();
+  }
+}
+
+function getSortedSelectedFiles() {
+  const order = getUploadSortOrder();
+  const list = [...selectedFiles];
+  if (order === "selected") return list;
+  const cmpName = (a, b) => (a.name || "").localeCompare(b.name || "", undefined, { numeric: true, sensitivity: "base" });
+  switch (order) {
+    case "name_asc": return list.sort(cmpName);
+    case "name_desc": return list.sort((a, b) => cmpName(b, a));
+    case "date_asc": return list.sort((a, b) => ((a.lastModified || 0) - (b.lastModified || 0)) || cmpName(a, b));
+    case "date_desc": return list.sort((a, b) => ((b.lastModified || 0) - (a.lastModified || 0)) || cmpName(a, b));
+    case "size_asc": return list.sort((a, b) => ((a.size || 0) - (b.size || 0)) || cmpName(a, b));
+    case "size_desc": return list.sort((a, b) => ((b.size || 0) - (a.size || 0)) || cmpName(a, b));
+    default: return list;
+  }
+}
+
+function applyTopBarPinState(isPinned) {
+  const bar = document.getElementById("top-sticky-bar");
+  const btn = document.getElementById("btn-pin-topbar");
+  if (bar) {
+    bar.classList.toggle("is-pinned", isPinned);
+  }
+  if (btn) {
+    btn.classList.toggle("is-pinned", isPinned);
+    btn.innerText = isPinned ? "📌 Pinned" : "📍 Pin Top Bar";
+    btn.title = isPinned
+      ? "Top bar, live stats, and tabs are frozen while scrolling (click to unpin)"
+      : "Top bar scrolls with page (click to pin/freeze at top)";
+  }
+}
+
+function initTopBarPin() {
+  const saved = localStorage.getItem("tg_topbar_pinned");
+  const isPinned = saved === null ? true : saved === "true";
+  applyTopBarPinState(isPinned);
+}
+
+function toggleTopBarPin() {
+  const bar = document.getElementById("top-sticky-bar");
+  const nextPinned = !(bar && bar.classList.contains("is-pinned"));
+  localStorage.setItem("tg_topbar_pinned", String(nextPinned));
+  applyTopBarPinState(nextPinned);
+  showToast(nextPinned ? "Top options & stats pinned to top." : "Top options & stats unpinned.", "info");
 }
 
 if (document.readyState === "loading") {
@@ -54,6 +327,7 @@ function switchTab(tabId) {
   if (tabId === "upload") {
     document.querySelector(".tab-btn:nth-child(1)").classList.add("active");
     document.getElementById("tab-upload").classList.add("active");
+    fetchDialogs(false);
   } else if (tabId === "queue") {
     document.querySelector(".tab-btn:nth-child(2)").classList.add("active");
     document.getElementById("tab-queue").classList.add("active");
@@ -260,7 +534,9 @@ function renderSelectedFiles() {
   // Count exact duplicates
   let exactDupCount = 0;
 
-  list.innerHTML = selectedFiles.map((f, idx) => {
+  list.innerHTML = getSortedSelectedFiles().map((f, displayIdx) => {
+    const idx = selectedFiles.indexOf(f);
+    const modDateStr = f.lastModified ? new Date(f.lastModified).toLocaleDateString() : "";
     const icon = getFileIcon(f.name, "auto");
     const key = `${f.name}::${f.size}`;
     const dupMatch = duplicateMatches[key];
@@ -282,12 +558,23 @@ function renderSelectedFiles() {
       }
     }
 
+    const autoSplitEnabled = document.getElementById("auto-split-checkbox")?.checked ?? true;
+    const isOversized = f.size > splitLimitBytes;
+    const splitPartsEst = isOversized ? Math.max(2, Math.ceil(f.size / splitLimitBytes)) : 0;
+    const splitBadgeHtml = isOversized
+      ? (autoSplitEnabled
+          ? `<span style="background: rgba(139, 92, 246, 0.2); color: var(--accent-purple); padding: 1px 6px; border-radius: 4px; font-size: 0.7rem; font-weight: 600; white-space: nowrap; flex-shrink: 0;">✂️ ~${splitPartsEst} parts</span>`
+          : `<span style="background: rgba(245, 158, 11, 0.2); color: var(--accent-amber); padding: 1px 6px; border-radius: 4px; font-size: 0.7rem; font-weight: 600; white-space: nowrap; flex-shrink: 0;">⚠️ > Free Limit</span>`)
+      : "";
+
     return `
       <div style="display: flex; align-items: center; justify-content: space-between; padding: 0.4rem 0.65rem; border-radius: var(--radius-sm); ${itemStyle} font-size: 0.8rem; gap: 0.5rem; min-width: 0;">
         <div style="display: flex; align-items: center; gap: 0.4rem; overflow: hidden; white-space: nowrap; min-width: 0; flex: 1;">
+          <span class="seq-badge">#${displayIdx + 1}</span>
           <span style="flex-shrink: 0;">${icon}</span>
           <span style="font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1;" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
-          <span style="font-size: 0.72rem; color: var(--text-secondary); white-space: nowrap; flex-shrink: 0;">(${formatBytes(f.size)})</span>
+          <span style="font-size: 0.72rem; color: var(--text-secondary); white-space: nowrap; flex-shrink: 0;">(${formatBytes(f.size)}${modDateStr ? ` • ${modDateStr}` : ""})</span>
+          ${splitBadgeHtml}
           ${badgeHtml}
         </div>
         <button type="button" onclick="removeSelectedFile(${idx})" style="background: none; border: none; color: var(--accent-red); cursor: pointer; font-size: 0.9rem; padding: 2px 6px; flex-shrink: 0;" title="Remove this file">✕</button>
@@ -451,7 +738,9 @@ function renderDuplicateModalContent(data) {
 
   const totalFiles = data.total_known_files_in_group || 0;
   const internalDups = data.internal_duplicates || [];
-  const selectedDups = (data.file_matches || []).filter(m => m.status === "exact_duplicate");
+  const allMatches = data.file_matches || [];
+  const selectedDups = allMatches.filter(m => m.status === "exact_duplicate");
+  const nearDups = allMatches.filter(m => m.status === "same_name_diff_size" || m.status === "same_size_diff_name");
   const targetChat = data.target_chat || "";
 
   let html = `
@@ -502,20 +791,26 @@ function renderDuplicateModalContent(data) {
             <button type="button" class="btn btn-secondary btn-sm" onclick="removeDuplicateSelectedFiles(); openDuplicateScannerModal();" style="font-size: 0.75rem; padding: 2px 8px;">
               ⚡ Skip ${selectedDups.length} Duplicates from Queue
             </button>
-          ` : `<span style="font-size: 0.75rem; color: var(--accent-green); font-weight: 600;">✅ All Queued Files are New</span>`}
+          ` : (nearDups.length > 0
+            ? `<span style="font-size: 0.75rem; color: var(--accent-amber); font-weight: 600;">⚠️ ${nearDups.length} Possible Match${nearDups.length > 1 ? 'es' : ''} Found</span>`
+            : `<span style="font-size: 0.75rem; color: var(--accent-green); font-weight: 600;">✅ All Queued Files are New</span>`)}
         </div>
 
         <div style="max-height: 140px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px;">
-          ${(data.file_matches || []).map(m => {
+          ${allMatches.map(m => {
             const isDup = m.status === 'exact_duplicate';
+            const isNear = m.status === 'same_name_diff_size' || m.status === 'same_size_diff_name';
+            const bg = isDup ? 'rgba(239, 68, 68, 0.08)' : (isNear ? 'rgba(245, 158, 11, 0.08)' : 'var(--bg-secondary)');
+            const icon = isDup ? '⚠️' : (isNear ? '⚡' : '✅');
+            const clr = isDup ? 'var(--accent-red)' : (isNear ? 'var(--accent-amber)' : 'var(--accent-green)');
             return `
-              <div style="display: flex; align-items: center; justify-content: space-between; padding: 0.35rem 0.6rem; background: ${isDup ? 'rgba(239, 68, 68, 0.08)' : 'var(--bg-secondary)'}; border-radius: 4px; font-size: 0.78rem; gap: 0.5rem;">
+              <div style="display: flex; align-items: center; justify-content: space-between; padding: 0.35rem 0.6rem; background: ${bg}; border-radius: 4px; font-size: 0.78rem; gap: 0.5rem;">
                 <div style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1;">
-                  <span>${isDup ? '⚠️' : '✅'}</span>
+                  <span>${icon}</span>
                   <span style="font-weight: 500;">${escapeHtml(m.file.name)}</span>
                   <span style="opacity: 0.7; font-size: 0.72rem;">(${formatBytes(m.file.size)})</span>
                 </div>
-                <span style="font-size: 0.72rem; color: ${isDup ? 'var(--accent-red)' : 'var(--accent-green)'}; font-weight: 600; white-space: nowrap;">
+                <span style="font-size: 0.72rem; color: ${clr}; font-weight: 600; white-space: nowrap;">
                   ${escapeHtml(m.reason)}
                 </span>
               </div>
@@ -626,7 +921,7 @@ async function scanLocalPath() {
     const res = await fetch("/api/scan-folder", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ folder_path: pathVal, recursive: recursive })
+      body: JSON.stringify({ folder_path: pathVal, recursive: recursive, sort_order: getUploadSortOrder() })
     });
     const data = await res.json();
     if (!res.ok) {
@@ -641,11 +936,15 @@ async function scanLocalPath() {
     summary.innerHTML = `✅ ${typeLabel} with <strong>${data.count}</strong> file${data.count === 1 ? '' : 's'} (${formatBytes(data.total_size)}) ready to queue`;
 
     if (data.files && data.files.length > 0) {
-      filesList.innerHTML = data.files.slice(0, 15).map(f => `
-        <div style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
-          📄 ${escapeHtml(f.name)} <span style="opacity: 0.7;">(${formatBytes(f.size)})</span>
-        </div>
-      `).join("") + (data.count > 15 ? `<div style="font-style: italic; opacity: 0.7;">...and ${data.count - 15} more files</div>` : "");
+      filesList.innerHTML = data.files.map((f, idx) => {
+        const dt = f.mtime ? new Date(Number(f.mtime) * 1000).toLocaleDateString() : "";
+        return `
+        <div style="display: flex; align-items: center; gap: 0.35rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+          <span class="seq-badge">#${idx + 1}</span>
+          <span>📄 ${escapeHtml(f.name)}</span>
+          <span style="opacity: 0.7;">(${formatBytes(f.size)}${dt ? ` • ${dt}` : ""})</span>
+        </div>`;
+      }).join("") + (data.count > data.files.length ? `<div style="font-style: italic; opacity: 0.7;">...showing first ${data.files.length} of ${data.count} files in selected order</div>` : "");
     } else {
       filesList.innerHTML = `<div style="color: var(--accent-amber);">No uploadable files found in this directory.</div>`;
     }
@@ -658,7 +957,10 @@ async function scanLocalPath() {
 
 function handleDialogSelected(val) {
   if (val) {
+    const select = document.getElementById("dialog-select");
+    const title = (select && select.selectedIndex > 0) ? select.options[select.selectedIndex].text : "";
     document.getElementById("target-chat-input").value = val;
+    persistSelectedDestination(val, title);
     debounceCheckDuplicates();
   }
 }
@@ -672,8 +974,39 @@ async function checkStatus() {
     const res = await fetch("/api/status");
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
+    isQueuePaused = Boolean(data.queue_paused);
+    if (data.config && data.config.split_size_mb) {
+      splitLimitBytes = Number(data.config.split_size_mb) * 1024 * 1024;
+    }
+    if (data.config && data.config.default_target_chat) {
+      restoreSavedDestination(data.config.default_target_chat, data.config.default_chat_title || "");
+    }
+    if (data.config && data.config.speed_limit_mbps !== undefined) {
+      syncQosDropdownUI(Number(data.config.speed_limit_mbps || 0));
+    }
+    const engineSubEl = document.getElementById("stat-engine-sub");
+    if (engineSubEl) {
+      const sockCount = Math.max(1, Math.min(4, Number(data.config?.parallel_mtproto_sockets || 3)));
+      const fileCount = Math.max(1, Math.min(4, Number(data.config?.max_simultaneous_files || 1)));
+      const qosMbps = Number(data.config?.speed_limit_mbps || 0);
+      const sockLabel = sockCount > 1 ? `${sockCount}x sockets` : "1x socket";
+      const fileLabel = fileCount > 1 ? ` • ${fileCount} files` : "";
+      const qosLabel = qosMbps > 0 ? ` • QoS ${qosMbps} MB/s` : "";
+      const verLabel = data.app_version ? `v${data.app_version}${data.app_build ? ` (Build ${data.app_build})` : ""}` : "v1.7.0 (Build 7)";
+      engineSubEl.innerText = `${sockLabel}${fileLabel}${qosLabel} • ${verLabel}`;
+    }
+    const aboutVer = document.getElementById("about-version-line");
+    if (aboutVer && data.app_version) {
+      aboutVer.innerText = `Version v${data.app_version}${data.app_build ? ` (Build ${data.app_build})` : ""}`;
+    }
+    const aboutCreator = document.getElementById("about-creator-line");
+    if (aboutCreator && data.creator && data.creator.display_name) {
+      const h = data.creator.handle ? ` (@${data.creator.handle})` : "";
+      aboutCreator.innerText = `Developed by ${data.creator.display_name}${h}`;
+    }
     updateAuthUI(data.auth);
     updateStatsUI(data.stats);
+    updateQueueControlsUI(data.stats);
   } catch (err) {
     console.error("Status check failed:", err);
     if (badge && text) {
@@ -692,7 +1025,11 @@ function updateAuthUI(auth) {
 
   if (!badge || !text) return;
 
-  if (auth && auth.is_authorized && auth.user) {
+  const isAuthorizedNow = Boolean(auth && auth.is_authorized && auth.user);
+  const becameAuthorized = isAuthorizedNow && lastKnownAuthorized !== true;
+  lastKnownAuthorized = isAuthorizedNow;
+
+  if (isAuthorizedNow) {
     badge.className = "status-badge connected";
     const name = auth.user.first_name || auth.user.username || "Connected";
     const role = auth.user.is_bot ? "Bot" : "User";
@@ -701,6 +1038,9 @@ function updateAuthUI(auth) {
     if (logoutContainer) logoutContainer.style.display = "block";
     if (loggedUserName) loggedUserName.innerText = name;
     if (loggedUserSub) loggedUserSub.innerText = `@${auth.user.username || auth.user.id} • ${role}`;
+    if (becameAuthorized) {
+      fetchDialogs(false);
+    }
   } else {
     badge.className = "status-badge disconnected";
     text.innerText = (auth && auth.error) ? "Auth Error (Click Settings)" : "Disconnected (Click Settings)";
@@ -711,17 +1051,26 @@ function updateAuthUI(auth) {
 function updateStatsUI(stats) {
   if (!stats) return;
   const activeEl = document.getElementById("stat-active");
+  const activeSubEl = document.getElementById("stat-active-sub");
   const completedEl = document.getElementById("stat-completed");
   const transferredEl = document.getElementById("stat-transferred");
   const queueBadge = document.getElementById("queue-badge");
+  const activeCount = stats.active_tasks || 0;
+  const pausedCount = stats.paused_tasks || 0;
 
-  if (activeEl) activeEl.innerText = stats.active_tasks || 0;
+  if (activeEl) activeEl.innerText = activeCount;
+  if (activeSubEl) {
+    activeSubEl.innerText = pausedCount > 0
+      ? `${pausedCount} paused for later`
+      : "Queued, uploading or auto-retrying";
+  }
   if (completedEl) completedEl.innerText = stats.completed_tasks || 0;
   if (transferredEl) transferredEl.innerText = formatBytes(stats.total_bytes_transferred || 0);
 
   if (queueBadge) {
-    if (stats.active_tasks > 0) {
-      queueBadge.innerText = stats.active_tasks;
+    const totalPending = activeCount + pausedCount;
+    if (totalPending > 0) {
+      queueBadge.innerText = pausedCount > 0 && activeCount === 0 ? `⏸ ${pausedCount}` : totalPending;
       queueBadge.style.display = "inline-block";
     } else {
       queueBadge.style.display = "none";
@@ -729,35 +1078,180 @@ function updateStatsUI(stats) {
   }
 }
 
-// Fetch Dialogs / Chats
-async function fetchDialogs() {
+function updateQueueControlsUI(stats = null) {
+  const headerPauseBtn = document.getElementById("header-btn-pause-all");
+  const headerResumeBtn = document.getElementById("header-btn-resume-all");
+  const pauseAllBtn = document.getElementById("btn-pause-all");
+  const resumeAllBtn = document.getElementById("btn-resume-all");
+  const banner = document.getElementById("queue-paused-banner");
+  const bannerText = document.getElementById("queue-paused-text");
+
+  const activeFromTasks = currentTasks.filter(t => ["uploading", "queued", "retrying"].includes(t.status)).length;
+  const pausedFromTasks = currentTasks.filter(t => t.status === "paused").length;
+  const activeCount = stats && typeof stats.active_tasks === "number" ? stats.active_tasks : activeFromTasks;
+  const pausedCount = stats && typeof stats.paused_tasks === "number" ? stats.paused_tasks : pausedFromTasks;
+
+  [headerPauseBtn, pauseAllBtn].forEach(btn => {
+    if (!btn) return;
+    btn.style.display = "inline-flex";
+    btn.disabled = isQueuePaused && activeCount === 0;
+    btn.innerText = (isQueuePaused && activeCount === 0) ? "⏸ Paused" : "⏸ Pause All";
+  });
+  [headerResumeBtn, resumeAllBtn].forEach(btn => {
+    if (!btn) return;
+    btn.style.display = "inline-flex";
+    btn.disabled = !isQueuePaused && pausedCount === 0;
+    btn.innerText = pausedCount > 0 ? `▶ Resume All (${pausedCount})` : "▶ Resume All";
+  });
+  if (banner) {
+    banner.style.display = (isQueuePaused || pausedCount > 0) ? "flex" : "none";
+  }
+  if (bannerText) {
+    bannerText.innerText = pausedCount > 0
+      ? `${pausedCount} upload${pausedCount === 1 ? "" : "s"} paused with all uploaded chunks saved. Shift or close anytime and click ▶ Resume All when ready.`
+      : "Queue is paused. New or pending uploads will wait until you click ▶ Resume All.";
+  }
+}
+
+function renderDialogsDropdown(dialogs) {
   const select = document.getElementById("dialog-select");
   const targetInput = document.getElementById("target-chat-input");
   if (!select) return;
 
+  select.innerHTML = '<option value="">-- Choose from your Telegram dialogs --</option>';
+  if (!dialogs || dialogs.length === 0) return;
+
+  dialogs.forEach(d => {
+    const opt = document.createElement("option");
+    opt.value = String(d.id);
+    const icon = d.type === "channel" ? "📢" : (d.type === "group" ? "👥" : (d.type === "saved" ? "⭐" : "👤"));
+    opt.innerText = `${icon} ${d.title} (${d.type})`;
+    select.appendChild(opt);
+  });
+
+  const currentVal = (targetInput ? targetInput.value.trim() : "") || (localStorage.getItem("tg_default_target_chat") || "").trim();
+  if (currentVal) {
+    if (targetInput && !targetInput.value.trim()) targetInput.value = currentVal;
+    const matchIdx = Array.from(select.options).findIndex(o => String(o.value) === currentVal);
+    if (matchIdx > 0) select.selectedIndex = matchIdx;
+  } else if (targetInput) {
+    select.selectedIndex = 1;
+    targetInput.value = String(dialogs[0].id);
+    persistSelectedDestination(String(dialogs[0].id), dialogs[0].title || "");
+    debounceCheckDuplicates();
+  }
+}
+
+// Fetch Dialogs / Chats
+async function fetchDialogs(showFeedback = false) {
+  const select = document.getElementById("dialog-select");
+  const targetInput = document.getElementById("target-chat-input");
+  const refreshBtn = document.getElementById("btn-refresh-dialogs");
+  if (!select) return;
+
+  if (showFeedback && refreshBtn) {
+    refreshBtn.disabled = true;
+    refreshBtn.innerText = "⏳";
+  }
+
   try {
-    const res = await fetch("/api/dialogs");
+    const typedTarget = targetInput ? targetInput.value.trim() : "";
+    const url = typedTarget
+      ? `/api/dialogs?target_chat=${encodeURIComponent(typedTarget)}`
+      : "/api/dialogs";
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
-    select.innerHTML = '<option value="">-- Choose from your Telegram dialogs --</option>';
+    const dialogs = data.dialogs || [];
+    renderDialogsDropdown(dialogs);
 
-    if (data.dialogs && data.dialogs.length > 0) {
-      data.dialogs.forEach(d => {
-        const opt = document.createElement("option");
-        opt.value = d.id;
-        const icon = d.type === "channel" ? "📢" : (d.type === "group" ? "👥" : (d.type === "saved" ? "⭐" : "👤"));
-        opt.innerText = `${icon} ${d.title} (${d.type})`;
-        select.appendChild(opt);
-      });
-
-      // If user hasn't typed a destination yet, pre-select the detected dialog!
-      if (targetInput && (!targetInput.value.trim() || targetInput.value.trim().length === 0)) {
-        select.selectedIndex = 1;
-        targetInput.value = data.dialogs[0].id;
-        debounceCheckDuplicates();
+    if (dialogs.length > 0) {
+      if (showFeedback) {
+        showToast(`Synced ${dialogs.length} Telegram group(s)/chat(s).`, "success");
       }
+    } else if (showFeedback) {
+      showToast("No groups found yet. Add your bot to the group, send /start, or enter Chat ID & click + Add.", "warning");
     }
   } catch (err) {
     console.error("Failed to fetch dialogs:", err);
+    if (showFeedback) {
+      showToast(`Failed to refresh groups: ${err.message}`, "error");
+    }
+  } finally {
+    if (refreshBtn) {
+      refreshBtn.disabled = false;
+      refreshBtn.innerText = "🔄";
+    }
+  }
+}
+
+async function addTargetDialog() {
+  const targetInput = document.getElementById("target-chat-input");
+  const addBtn = document.getElementById("btn-add-dialog");
+  const val = targetInput ? targetInput.value.trim() : "";
+
+  if (!val) {
+    showToast("Enter a Chat ID (e.g. -100...), @channel, or group name in the box first, then click + Add.", "warning");
+    if (targetInput) targetInput.focus();
+    return;
+  }
+
+  if (addBtn) {
+    addBtn.disabled = true;
+    addBtn.innerText = "Adding...";
+  }
+  try {
+    const res = await fetch("/api/dialogs/add", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target_chat: val })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Could not add group");
+
+    if (data.dialog && data.dialog.id && targetInput) {
+      targetInput.value = String(data.dialog.id);
+    }
+    renderDialogsDropdown(data.dialogs || []);
+    debounceCheckDuplicates();
+    showToast(`Added "${data.dialog?.title || val}" to dropdown!`, "success");
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    if (addBtn) {
+      addBtn.disabled = false;
+      addBtn.innerText = "➕ Add";
+    }
+  }
+}
+
+async function removeSelectedDialog() {
+  const select = document.getElementById("dialog-select");
+  const targetInput = document.getElementById("target-chat-input");
+  const selectedId = select && select.selectedIndex > 0 ? select.value : (targetInput ? targetInput.value.trim() : "");
+  const selectedLabel = select && select.selectedIndex > 0 ? select.options[select.selectedIndex].text : selectedId;
+
+  if (!selectedId) {
+    showToast("Select a group from the dropdown to remove.", "warning");
+    return;
+  }
+  if (!confirm(`Remove "${selectedLabel}" from the dropdown?\n\n(Your upload history and Telegram messages stay safe; you can re-add it anytime.)`)) {
+    return;
+  }
+
+  try {
+    const res = await fetch(`/api/dialogs/${encodeURIComponent(selectedId)}`, { method: "DELETE" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Failed to remove group");
+
+    if (targetInput && targetInput.value.trim() === String(selectedId)) {
+      targetInput.value = "";
+    }
+    renderDialogsDropdown(data.dialogs || []);
+    debounceCheckDuplicates();
+    showToast(`Removed "${selectedLabel}" from dropdown.`, "info");
+  } catch (err) {
+    showToast(err.message, "error");
   }
 }
 
@@ -782,6 +1276,38 @@ function toggleStreamingNotice() {
 }
 
 // Queue Upload Action (Single or Multiple / Folder)
+function uploadFileViaStream(file, queryParams, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/api/upload-stream?${queryParams.toString()}`, true);
+    xhr.timeout = 0;
+
+    if (xhr.upload && typeof onProgress === "function") {
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          onProgress(Math.min(100, Math.round((ev.loaded / ev.total) * 100)));
+        }
+      };
+    }
+
+    xhr.onload = () => {
+      let data = {};
+      try {
+        data = JSON.parse(xhr.responseText || "{}");
+      } catch (_) {}
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(data);
+      } else {
+        reject(new Error(data.detail || `Upload failed (HTTP ${xhr.status})`));
+      }
+    };
+
+    xhr.onerror = () => reject(new Error("Network/stream error while staging file."));
+    xhr.onabort = () => reject(new Error("Upload cancelled."));
+    xhr.send(file);
+  });
+}
+
 async function queueUpload() {
   const targetChat = document.getElementById("target-chat-input").value.trim();
   const caption = document.getElementById("caption-input").value.trim();
@@ -791,6 +1317,10 @@ async function queueUpload() {
   const recursive = document.getElementById("local-recursive-checkbox").checked;
   const skipDuplicatesCheckbox = document.getElementById("skip-duplicates-checkbox");
   const skipDuplicates = skipDuplicatesCheckbox ? skipDuplicatesCheckbox.checked : true;
+  const autoSplitCheckbox = document.getElementById("auto-split-checkbox");
+  const autoSplit = autoSplitCheckbox ? autoSplitCheckbox.checked : true;
+  const splitModeElem = document.getElementById("split-mode-select");
+  const splitMode = splitModeElem ? splitModeElem.value : "auto";
 
   if (!targetChat) {
     showToast("Please select or enter a destination chat/group.", "error");
@@ -802,38 +1332,72 @@ async function queueUpload() {
   if (selectElem && selectElem.selectedIndex > 0 && String(selectElem.value) === String(targetChat)) {
     chatTitle = selectElem.options[selectElem.selectedIndex].text;
   }
+  persistSelectedDestination(targetChat, chatTitle);
+  const batchSessionId = `session_${new Date().toISOString().replace(/[-:T]/g, "").slice(0, 15).replace(/^(\d{8})(\d{6})/, "$1_$2")}`;
 
   const btn = document.getElementById("btn-queue-upload");
+  const hasOversized = autoSplit && selectedFiles.some(f => f.size > splitLimitBytes);
   btn.disabled = true;
-  btn.innerText = "Queueing...";
+  btn.innerText = hasOversized ? "✂️ Splitting & Queueing..." : "Queueing...";
 
   try {
-    // Priority 1: Browser files selected or dropped
+    // Priority 1: Browser files selected or dropped — stream each directly without SpooledTemporaryFile copy
     if (selectedFiles.length > 0) {
-      const formData = new FormData();
-      for (const f of selectedFiles) {
-        formData.append("files", f);
-      }
-      formData.append("target_chat", targetChat);
-      if (chatTitle) formData.append("chat_title", chatTitle);
-      formData.append("caption", caption);
-      formData.append("media_type", mediaType);
-      formData.append("force_document", forceDocument);
-      formData.append("skip_duplicates", skipDuplicates);
+      let totalQueued = 0;
+      let totalSkipped = 0;
+      let totalSplitParts = 0;
+      let queuePaused = false;
+      const totalFiles = selectedFiles.length;
+      const filesSnapshot = getSortedSelectedFiles();
 
-      const res = await fetch("/api/upload", {
-        method: "POST",
-        body: formData
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Failed to upload files");
+      for (let i = 0; i < filesSnapshot.length; i++) {
+        const f = filesSnapshot[i];
+        const params = new URLSearchParams({
+          file_name: f.name,
+          file_size: String(f.size || 0),
+          target_chat: targetChat,
+          caption: caption,
+          media_type: mediaType,
+          force_document: String(forceDocument),
+          skip_duplicates: String(skipDuplicates),
+          auto_split: String(autoSplit),
+          split_mode: splitMode,
+          session_id: batchSessionId,
+          sequence_order: String(i + 1)
+        });
+        if (chatTitle) params.set("chat_title", chatTitle);
 
-      const count = data.queued_count || 0;
-      let toastMsg = `Queued ${count} file${count > 1 ? 's' : ''}! Starting upload...`;
-      if (data.skipped_duplicates_count > 0) {
-        toastMsg = `Queued ${count} new file${count > 1 ? 's' : ''} (${data.skipped_duplicates_count} duplicate${data.skipped_duplicates_count > 1 ? 's' : ''} auto-skipped)`;
+        const isOversizedThis = autoSplit && f.size > splitLimitBytes;
+        const actionLabel = isOversizedThis ? "✂️ Splitting & Streaming" : "⬆️ Staging";
+        btn.innerText = `${actionLabel} (${i + 1}/${totalFiles}): 0%`;
+
+        const data = await uploadFileViaStream(f, params, (pct) => {
+          btn.innerText = pct >= 100 && isOversizedThis
+            ? `✂️ Finalizing split parts (${i + 1}/${totalFiles})...`
+            : `${actionLabel} (${i + 1}/${totalFiles}): ${pct}%`;
+        });
+
+        totalQueued += data.queued_count || 0;
+        totalSkipped += data.skipped_duplicates_count || 0;
+        totalSplitParts += data.split_parts_count || 0;
+        queuePaused = Boolean(data.queue_paused);
+
+        // Remove completed file from selectedFiles so partial failures keep remaining files
+        const doneIdx = selectedFiles.indexOf(f);
+        if (doneIdx !== -1) {
+          selectedFiles.splice(doneIdx, 1);
+          renderSelectedFiles();
+        }
       }
-      showToast(toastMsg, count > 0 ? "success" : "info");
+
+      const splitNote = totalSplitParts > 0 ? ` (${totalSplitParts} split parts <= 1.9 GB)` : "";
+      let toastMsg = queuePaused
+        ? `Queued ${totalQueued} file${totalQueued > 1 ? 's' : ''}${splitNote} (Queue paused — click ▶ Resume All when ready).`
+        : `Queued ${totalQueued} file${totalQueued > 1 ? 's' : ''}${splitNote}! Starting upload...`;
+      if (totalSkipped > 0) {
+        toastMsg = `Queued ${totalQueued} new file${totalQueued > 1 ? 's' : ''}${splitNote} (${totalSkipped} duplicate${totalSkipped > 1 ? 's' : ''} auto-skipped)`;
+      }
+      showToast(toastMsg, totalQueued > 0 ? (queuePaused ? "info" : "success") : "info");
       clearSelectedFiles();
     } else if (localPath) {
       // Priority 2: Local server path or folder
@@ -848,18 +1412,24 @@ async function queueUpload() {
           media_type: mediaType,
           force_document: forceDocument,
           recursive: recursive,
-          skip_duplicates: skipDuplicates
+          skip_duplicates: skipDuplicates,
+          auto_split: autoSplit,
+          split_mode: splitMode,
+          sort_order: getUploadSortOrder()
         })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Failed to queue local files");
 
       const count = data.queued_count || 0;
-      let toastMsg = `Queued ${count} file${count > 1 ? 's' : ''} from local path!`;
+      const splitNote = data.split_parts_count > 0 ? ` (${data.split_parts_count} split parts <= 1.9 GB)` : "";
+      let toastMsg = data.queue_paused
+        ? `Queued ${count} file${count > 1 ? 's' : ''}${splitNote} from local path (Queue paused — click ▶ Resume All when ready).`
+        : `Queued ${count} file${count > 1 ? 's' : ''}${splitNote} from local path!`;
       if (data.skipped_duplicates_count > 0) {
-        toastMsg = `Queued ${count} new file${count > 1 ? 's' : ''} (${data.skipped_duplicates_count} duplicate${data.skipped_duplicates_count > 1 ? 's' : ''} auto-skipped)`;
+        toastMsg = `Queued ${count} new file${count > 1 ? 's' : ''}${splitNote} (${data.skipped_duplicates_count} duplicate${data.skipped_duplicates_count > 1 ? 's' : ''} auto-skipped)`;
       }
-      showToast(toastMsg, count > 0 ? "success" : "info");
+      showToast(toastMsg, count > 0 ? (data.queue_paused ? "info" : "success") : "info");
       document.getElementById("local-path-input").value = "";
       document.getElementById("local-scan-preview").style.display = "none";
     } else {
@@ -884,45 +1454,281 @@ async function fetchTasks() {
     const res = await fetch("/api/tasks");
     const data = await res.json();
     currentTasks = data.tasks || [];
+    if (typeof data.queue_paused === "boolean") {
+      isQueuePaused = data.queue_paused;
+    }
     renderTasks();
+    updateQueueControlsUI();
   } catch (err) {
     console.error("Failed to fetch tasks:", err);
   }
 }
 
+function getTaskSortRank(status) {
+  switch (status) {
+    case "uploading": return 0;
+    case "retrying": return 1;
+    case "queued":
+    case "pending": return 2;
+    case "paused": return 3;
+    case "failed": return 4;
+    case "completed": return 5;
+    case "cancelled": return 6;
+    default: return 7;
+  }
+}
+
+function initQueueViewToggle() {
+  const btn = document.getElementById("btn-queue-view-toggle");
+  if (btn) btn.innerText = queueViewMode === "table" ? "🃏 Cards View" : "🗂 Compact Table";
+}
+
+function toggleQueueViewMode() {
+  queueViewMode = queueViewMode === "table" ? "cards" : "table";
+  localStorage.setItem("tg_queue_view_mode", queueViewMode);
+  initQueueViewToggle();
+  renderTasks();
+}
+
+function setQueueDateFilter(mode) {
+  queueDateFilter = mode;
+  if (mode !== "custom") {
+    const dp = document.getElementById("queue-date-picker");
+    if (dp) dp.value = "";
+  }
+  document.querySelectorAll("#queue-date-chips .filter-chip").forEach(btn => {
+    btn.classList.toggle("is-active", btn.dataset.dateFilter === mode);
+  });
+  renderTasks();
+}
+
+function handleQueueDatePickerChange() {
+  const dp = document.getElementById("queue-date-picker");
+  if (dp && dp.value) {
+    queueDateFilter = "custom";
+    document.querySelectorAll("#queue-date-chips .filter-chip").forEach(btn => btn.classList.remove("is-active"));
+  } else {
+    setQueueDateFilter("all");
+    return;
+  }
+  renderTasks();
+}
+
+function setQueueStatusFilter(status) {
+  queueStatusFilter = status;
+  document.querySelectorAll("#queue-status-chips .filter-chip").forEach(btn => {
+    btn.classList.toggle("is-active", btn.dataset.statusFilter === status);
+  });
+  renderTasks();
+}
+
+function handleQueueFilterChange() {
+  renderTasks();
+}
+
+function _taskLocalDateStr(task) {
+  const raw = task.completed_at || task.created_at || "";
+  if (!raw) return "";
+  const d = new Date(raw);
+  if (isNaN(d.getTime())) return "";
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function _todayOffsetStr(offsetDays) {
+  const d = new Date();
+  d.setDate(d.getDate() + offsetDays);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function _isTaskActiveStatus(st) {
+  return st === "uploading" || st === "queued" || st === "pending" || st === "retrying";
+}
+
+function updateGroupFilterOptions(tasks) {
+  const sel = document.getElementById("queue-group-filter");
+  if (!sel) return;
+  const prev = sel.value;
+  const groups = new Map();
+  tasks.forEach(t => {
+    const id = String(t.target_chat || "");
+    if (id && !groups.has(id)) groups.set(id, t.chat_title || id);
+  });
+  sel.innerHTML = '<option value="">All Groups / Chats</option>';
+  groups.forEach((label, id) => {
+    const opt = document.createElement("option");
+    opt.value = id;
+    opt.innerText = label;
+    sel.appendChild(opt);
+  });
+  if (prev && groups.has(prev)) sel.value = prev;
+}
+
 function renderTasks() {
   const list = document.getElementById("task-list");
   const empty = document.getElementById("empty-queue");
+  const titleEl = document.getElementById("queue-title-label");
 
   if (!currentTasks || currentTasks.length === 0) {
     list.innerHTML = "";
     empty.style.display = "block";
+    if (titleEl) titleEl.innerText = "Active & Pending Uploads";
+    renderActiveUploadDock();
+    return;
+  }
+  renderActiveUploadDock();
+
+  updateGroupFilterOptions(currentTasks);
+  const searchQuery = (document.getElementById("queue-search-input")?.value || "").trim().toLowerCase();
+  const groupFilter = (document.getElementById("queue-group-filter")?.value || "").trim();
+  const pickedDate = (document.getElementById("queue-date-picker")?.value || "").trim();
+  const alwaysActive = Boolean(document.getElementById("queue-always-active")?.checked ?? true);
+
+  const todayStr = _todayOffsetStr(0);
+  const yestStr = _todayOffsetStr(-1);
+  const sevenDaysAgo = new Date();
+  sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
+  const sevenDaysMs = sevenDaysAgo.setHours(0, 0, 0, 0);
+
+  const todayCount = currentTasks.filter(t => _taskLocalDateStr(t) === todayStr).length;
+  const yestCount = currentTasks.filter(t => _taskLocalDateStr(t) === yestStr).length;
+  const dateChips = {
+    all: `All Dates (${currentTasks.length})`,
+    today: `Today (${todayCount})`,
+    yesterday: `Yesterday (${yestCount})`,
+  };
+  Object.entries(dateChips).forEach(([k, label]) => {
+    const btn = document.querySelector(`#queue-date-chips [data-date-filter="${k}"]`);
+    if (btn) btn.innerText = label;
+  });
+
+  const filtered = currentTasks.filter(t => {
+    const isActive = _isTaskActiveStatus(t.status);
+    if (queueStatusFilter !== "all") {
+      if (queueStatusFilter === "active" && !isActive) return false;
+      if (queueStatusFilter !== "active" && t.status !== queueStatusFilter) return false;
+    }
+    if (groupFilter && String(t.target_chat || "") !== groupFilter) return false;
+    if (searchQuery) {
+      const hay = `${t.file_name || ""} ${t.chat_title || ""} ${t.target_chat || ""} ${t.caption || ""} #${t.message_id || ""} ${t.id || ""}`.toLowerCase();
+      if (!hay.includes(searchQuery)) return false;
+    }
+    if (queueDateFilter !== "all" && !(alwaysActive && isActive)) {
+      const ds = _taskLocalDateStr(t);
+      if (queueDateFilter === "today" && ds !== todayStr) return false;
+      if (queueDateFilter === "yesterday" && ds !== yestStr) return false;
+      if (queueDateFilter === "custom" && pickedDate && ds !== pickedDate) return false;
+      if (queueDateFilter === "7d") {
+        const dt = new Date(t.completed_at || t.created_at || 0).getTime();
+        if (!dt || dt < sevenDaysMs) return false;
+      }
+    }
+    return true;
+  });
+
+  const sortedTasks = [...filtered].sort((a, b) => {
+    const rankDiff = getTaskSortRank(a.status) - getTaskSortRank(b.status);
+    if (rankDiff !== 0) return rankDiff;
+    return (Number(b.id) || 0) - (Number(a.id) || 0);
+  });
+
+  const finishedTotal = currentTasks.filter(t => t.status === "completed").length;
+  if (titleEl) {
+    const shownNote = sortedTasks.length !== currentTasks.length ? ` • Showing ${sortedTasks.length}` : "";
+    titleEl.innerText = `Active & Pending Uploads (${currentTasks.length} total • ${finishedTotal} done${shownNote})`;
+  }
+
+  if (sortedTasks.length === 0) {
+    list.innerHTML = `<div style="text-align: center; padding: 1.5rem; color: var(--text-muted); font-size: 0.85rem;">No uploads match your current search/date/status filters.</div>`;
+    empty.style.display = "none";
     return;
   }
 
   empty.style.display = "none";
-  list.innerHTML = currentTasks.map(t => createTaskCardHtml(t)).join("");
+  if (queueViewMode === "table") {
+    list.innerHTML = `
+      <div class="queue-table-wrap">
+        <table class="queue-table">
+          <thead>
+            <tr>
+              <th>File</th>
+              <th>Group</th>
+              <th>Size</th>
+              <th>Status</th>
+              <th>Date</th>
+              <th>Msg</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${sortedTasks.map(t => createTaskRowHtml(t)).join("")}
+          </tbody>
+        </table>
+      </div>`;
+  } else {
+    list.innerHTML = sortedTasks.map(t => createTaskCardHtml(t)).join("");
+  }
+}
+
+function createTaskRowHtml(t) {
+  const isUploading = t.status === "uploading";
+  const ds = _taskLocalDateStr(t) || "-";
+  const msgStr = t.message_id ? `#${t.message_id}` : "-";
+  const statusText = isUploading ? "📌 UPLOADING" : t.status.toUpperCase();
+  const skipBtn = t.status === "retrying"
+    ? `<button class="btn btn-secondary btn-sm" style="padding:2px 6px;font-size:0.7rem;" onclick="skipOrderHold(${t.id})">⏭ Skip</button>`
+    : "";
+  const cancelBtn = (t.status !== "completed" && t.status !== "cancelled")
+    ? `<button class="btn btn-danger btn-sm" style="padding:2px 6px;font-size:0.7rem;" onclick="deleteTask(${t.id})">✕</button>`
+    : "";
+  const resumeBtn = t.status === "paused"
+    ? `<button class="btn btn-primary btn-sm" style="padding:2px 6px;font-size:0.7rem;" onclick="resumeTask(${t.id})">▶</button>`
+    : (t.status === "failed" || t.status === "retrying"
+        ? `<button class="btn btn-primary btn-sm" style="padding:2px 6px;font-size:0.7rem;" onclick="retryTask(${t.id})">🔁</button>`
+        : "");
+  return `
+    <tr class="${isUploading ? 'is-uploading-pinned' : ''}">
+      <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(t.file_name)}">${escapeHtml(t.file_name)}</td>
+      <td style="max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(t.chat_title || t.target_chat)}</td>
+      <td style="white-space:nowrap;">${formatBytes(t.file_size)}</td>
+      <td><span class="task-badge ${t.status}">${statusText}</span></td>
+      <td style="white-space:nowrap;">${ds}</td>
+      <td style="white-space:nowrap;">${msgStr}</td>
+      <td style="white-space:nowrap;display:flex;gap:3px;">${resumeBtn}${skipBtn}${cancelBtn}</td>
+    </tr>`;
 }
 
 function createTaskCardHtml(t) {
   const percent = t.file_size > 0 ? Math.min(100, Math.round((t.bytes_uploaded / t.file_size) * 100)) : 0;
-  const isPulse = t.status === "uploading" ? "pulse" : "";
+  const isUploading = t.status === "uploading";
+  const isPulse = isUploading ? "pulse" : "";
   const icon = getFileIcon(t.file_name, t.media_type);
 
   // Status text & badge
   let badgeClass = t.status;
-  let statusText = t.status.toUpperCase();
+  let statusText = isUploading ? "📌 UPLOADING NOW" : t.status.toUpperCase();
   if (t.status === "retrying") {
     statusText = "AUTO-RETRYING";
   }
 
   let actionsHtml = "";
-  if (t.status === "uploading" || t.status === "queued") {
+  if (t.status === "uploading" || t.status === "queued" || t.status === "retrying") {
     actionsHtml = `<button class="btn btn-secondary btn-sm" onclick="pauseTask(${t.id})">⏸ Pause</button>`;
   } else if (t.status === "paused") {
     actionsHtml = `<button class="btn btn-primary btn-sm" onclick="resumeTask(${t.id})">▶ Resume</button>`;
-  } else if (t.status === "retrying" || t.status === "failed") {
+  } else if (t.status === "failed") {
     actionsHtml = `<button class="btn btn-primary btn-sm" onclick="retryTask(${t.id})">🔁 Retry Now</button>`;
+  }
+  if (t.status === "retrying") {
+    actionsHtml += `<button class="btn btn-secondary btn-sm" onclick="retryTask(${t.id})">🔁 Retry Now</button>`;
+    if (!t.skip_order_hold) {
+      actionsHtml += `<button class="btn btn-secondary btn-sm" onclick="skipOrderHold(${t.id})" title="Allow later queued files to deliver without waiting for this retrying file">⏭ Skip Hold</button>`;
+    }
   }
   if (t.status !== "completed" && t.status !== "cancelled") {
     actionsHtml += `<button class="btn btn-danger btn-sm" onclick="deleteTask(${t.id})">✕ Cancel</button>`;
@@ -932,6 +1738,8 @@ function createTaskCardHtml(t) {
   let noticeHtml = "";
   if (t.status === "retrying" && t.error_message) {
     noticeHtml = `<div class="auto-resume-notice">⚡ Auto-resume: ${escapeHtml(t.error_message)}</div>`;
+  } else if (t.status === "paused") {
+    noticeHtml = `<div style="font-size: 0.75rem; color: var(--accent-purple); margin-top: 0.4rem;">⏸ Paused — ${t.completed_parts}/${t.total_parts} chunks saved for later resume</div>`;
   }
 
   const actionsSection = actionsHtml
@@ -942,7 +1750,7 @@ function createTaskCardHtml(t) {
     : "";
 
   return `
-    <div id="task-card-${t.id}" class="task-item">
+    <div id="task-card-${t.id}" class="task-item${isUploading ? ' is-uploading-pinned' : ''}">
       <div class="task-item-header">
         <div class="task-info-main">
           <div class="task-icon">${icon}</div>
@@ -989,6 +1797,7 @@ function connectWebSocket() {
     console.log("WebSocket connected to Telegram Uploader.");
     fetchTasks();
     checkStatus();
+    fetchDialogs(false);
   };
 
   ws.onmessage = (event) => {
@@ -1017,13 +1826,22 @@ function handleWsEvent(msg) {
 
   if (type === "init") {
     if (msg.stats) updateStatsUI(msg.stats);
+  } else if (type === "status_update") {
+    if (d.message && d.message.includes("Splitting")) {
+      showToast(d.message, "info");
+    }
   } else if (type === "progress") {
     updateProgressUI(d);
-  } else if (type === "task_started" || type === "task_queued" || type === "task_completed" || type === "task_retrying" || type === "task_failed" || type === "task_paused" || type === "task_resumed" || type === "task_cancelled") {
+  } else if (type === "queue_paused" || type === "queue_resumed") {
+    isQueuePaused = Boolean(d.queue_paused);
+    fetchTasks();
+    checkStatus();
+  } else if (type === "task_started" || type === "task_queued" || type === "task_completed" || type === "task_retrying" || type === "task_failed" || type === "task_paused" || type === "task_resumed" || type === "task_cancelled" || type === "queue_cancelled_queued" || type === "task_order_skipped") {
     fetchTasks();
     checkStatus();
     if (type === "task_completed") {
       showToast(`Delivered to Telegram!`, "success");
+      loadCacheStats();
     } else if (type === "task_retrying") {
       showToast(`Upload interrupted. Auto-resuming in ${d.retry_in || 'a few'}s...`, "warning");
     }
@@ -1055,13 +1873,24 @@ function updateProgressUI(d) {
   if (partsSpan) {
     partsSpan.innerText = `${d.completed_parts}/${d.total_parts}`;
   }
+
+  const dockBar = document.getElementById(`dock-bar-${taskId}`);
+  const dockMeta = document.getElementById(`dock-meta-${taskId}`);
+  if (dockBar) dockBar.style.width = `${d.percent}%`;
+  if (dockMeta) {
+    const speedStr = d.speed > 0 ? ` • ${formatBytes(d.speed)}/s` : "";
+    const etaStr = d.eta > 0 ? ` • ETA ${formatTime(d.eta)}` : "";
+    dockMeta.innerText = `${d.percent}% • ${formatBytes(d.uploaded_bytes)}/${formatBytes(d.total_bytes)}${speedStr}${etaStr}`;
+  }
 }
 
 // Task Actions
 async function pauseTask(taskId) {
   try {
     await fetch(`/api/tasks/${taskId}/pause`, { method: "POST" });
-    fetchTasks();
+    showToast("Upload paused. Saved chunks can be resumed anytime.", "info");
+    await fetchTasks();
+    await checkStatus();
   } catch (e) {
     showToast(e.message, "error");
   }
@@ -1070,7 +1899,37 @@ async function pauseTask(taskId) {
 async function resumeTask(taskId) {
   try {
     await fetch(`/api/tasks/${taskId}/resume`, { method: "POST" });
-    fetchTasks();
+    showToast("Resuming upload from saved progress...", "success");
+    await fetchTasks();
+    await checkStatus();
+  } catch (e) {
+    showToast(e.message, "error");
+  }
+}
+
+async function pauseAllQueue() {
+  try {
+    const res = await fetch("/api/queue/pause-all", { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Failed to pause queue");
+    isQueuePaused = true;
+    showToast(`Paused ${data.paused_count || 0} upload(s). Safe to shift or close anytime!`, "info");
+    await fetchTasks();
+    await checkStatus();
+  } catch (e) {
+    showToast(e.message, "error");
+  }
+}
+
+async function resumeAllQueue() {
+  try {
+    const res = await fetch("/api/queue/resume-all", { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Failed to resume queue");
+    isQueuePaused = false;
+    showToast(`Resuming ${data.resumed_count || 0} paused upload(s)!`, "success");
+    await fetchTasks();
+    await checkStatus();
   } catch (e) {
     showToast(e.message, "error");
   }
@@ -1316,6 +2175,135 @@ async function logout() {
   }
 }
 
+async function cancelAllQueued() {
+  if (!confirm("Cancel all waiting queued and retrying uploads? (Your original files and any already completed uploads stay untouched.)")) return;
+  try {
+    const res = await fetch("/api/queue/cancel-queued", { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Failed to cancel queued tasks");
+    showToast(`Cancelled ${data.cancelled_count || 0} queued upload(s).`, "info");
+    await fetchTasks();
+    await checkStatus();
+    loadCacheStats();
+  } catch (e) {
+    showToast(e.message, "error");
+  }
+}
+
+async function skipOrderHold(taskId) {
+  try {
+    const res = await fetch(`/api/tasks/${taskId}/skip-hold`, { method: "POST" });
+    if (!res.ok) throw new Error("Failed to skip delivery hold");
+    showToast("Released delivery-order hold for this item.", "info");
+    await fetchTasks();
+  } catch (e) {
+    showToast(e.message, "error");
+  }
+}
+
+function syncQosDropdownUI(mbps) {
+  const sel = document.getElementById("qos-limit-select");
+  const custom = document.getElementById("qos-custom-mbps");
+  if (!sel || !custom) return;
+  const presets = ["0", "1", "2", "5", "10", "20"];
+  const valStr = String(mbps > 0 ? mbps : 0);
+  if (presets.includes(valStr)) {
+    sel.value = valStr;
+    custom.style.display = "none";
+  } else {
+    sel.value = "custom";
+    custom.style.display = "inline-block";
+    custom.value = String(mbps);
+  }
+}
+
+async function applyQosPreset(val) {
+  const custom = document.getElementById("qos-custom-mbps");
+  if (val === "custom") {
+    if (custom) {
+      custom.style.display = "inline-block";
+      custom.focus();
+    }
+    return;
+  }
+  if (custom) custom.style.display = "none";
+  await pushQosLimit(parseFloat(val) || 0);
+}
+
+async function applyCustomQos() {
+  const custom = document.getElementById("qos-custom-mbps");
+  await pushQosLimit(Math.max(0, parseFloat(custom?.value) || 0));
+}
+
+async function pushQosLimit(mbps) {
+  try {
+    const res = await fetch("/api/qos", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ speed_limit_mbps: mbps })
+    });
+    if (!res.ok) throw new Error("Failed to update QoS speed limit");
+    showToast(mbps > 0 ? `QoS speed limit set to ${mbps} MB/s (live).` : "QoS speed limit disabled (Unlimited).", "success");
+    checkStatus();
+  } catch (e) {
+    showToast(e.message, "error");
+  }
+}
+
+async function openReportsModal() {
+  const modal = document.getElementById("reports-modal");
+  const body = document.getElementById("reports-modal-body");
+  if (!modal || !body) return;
+  modal.style.display = "flex";
+  body.innerHTML = "Loading session reports...";
+  try {
+    const res = await fetch("/api/reports");
+    const data = await res.json();
+    const list = data.reports || [];
+    if (list.length === 0) {
+      body.innerHTML = `<div style="padding:1rem;text-align:center;">No session reports yet. Click <strong>Generate Latest Report</strong> above after queueing or completing uploads.</div>`;
+      return;
+    }
+    body.innerHTML = `
+      <div style="font-size:0.72rem;color:var(--text-muted);margin-bottom:0.65rem;">Saved in: <code>${escapeHtml(data.reports_dir || "")}</code></div>
+      <div style="display:flex;flex-direction:column;gap:0.55rem;">
+        ${list.map(r => {
+          const s = r.summary || {};
+          const links = Object.entries(r.files || {}).map(([ext, fname]) =>
+            `<a class="btn btn-secondary btn-sm" style="text-decoration:none;font-size:0.72rem;padding:2px 8px;" href="/api/reports/${encodeURIComponent(fname)}" download>⬇ ${ext.toUpperCase()}</a>`
+          ).join(" ");
+          return `
+            <div style="background:var(--bg-secondary);border:1px solid var(--border-color);border-radius:var(--radius-sm);padding:0.65rem 0.8rem;display:flex;justify-content:space-between;align-items:center;gap:0.6rem;flex-wrap:wrap;">
+              <div>
+                <div style="font-weight:600;color:var(--text-primary);">${escapeHtml(r.session_id)}</div>
+                <div style="font-size:0.73rem;color:var(--text-secondary);">✅ ${s.completed || 0} done • ❌ ${s.failed || 0} failed • ✕ ${s.cancelled || 0} cancelled • 🔁 ${s.total_retries || 0} retries • ${formatBytes(s.bytes_completed || 0)}</div>
+              </div>
+              <div style="display:flex;gap:0.35rem;flex-wrap:wrap;">${links}</div>
+            </div>`;
+        }).join("")}
+      </div>`;
+  } catch (e) {
+    body.innerHTML = `<div style="color:var(--accent-red);">Failed to load reports: ${escapeHtml(e.message)}</div>`;
+  }
+}
+
+function closeReportsModal() {
+  const modal = document.getElementById("reports-modal");
+  if (modal) modal.style.display = "none";
+}
+
+async function exportLatestReport() {
+  try {
+    const res = await fetch("/api/reports/export", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Export failed");
+    showToast(`Report generated: ${data.report.session_id}`, "success");
+    openReportsModal();
+  } catch (e) {
+    showToast(e.message, "error");
+  }
+}
+
 async function loadSettings() {
   try {
     const res = await fetch("/api/settings");
@@ -1328,23 +2316,124 @@ async function loadSettings() {
     if (s.phone) document.getElementById("phone-input").value = s.phone;
     if (s.chunk_size_kb) document.getElementById("setting-chunk-size").value = s.chunk_size_kb;
     if (s.max_concurrent_chunks) document.getElementById("setting-concurrent").value = s.max_concurrent_chunks;
+    if (s.parallel_mtproto_sockets !== undefined) {
+      const sockEl = document.getElementById("setting-parallel-sockets");
+      if (sockEl) sockEl.value = Math.max(1, Math.min(4, parseInt(s.parallel_mtproto_sockets) || 3));
+    }
+    if (s.max_simultaneous_files !== undefined) {
+      const simEl = document.getElementById("setting-simultaneous-files");
+      if (simEl) simEl.value = Math.max(1, Math.min(4, parseInt(s.max_simultaneous_files) || 1));
+    }
+    if (s.include_filename_in_caption !== undefined) {
+      const fnBox = document.getElementById("setting-include-filename");
+      if (fnBox) fnBox.checked = Boolean(s.include_filename_in_caption);
+    }
+    if (s.strict_delivery_order !== undefined) {
+      const strictBox = document.getElementById("setting-strict-order");
+      if (strictBox) strictBox.checked = Boolean(s.strict_delivery_order);
+    }
     if (s.max_retries) document.getElementById("setting-max-retries").value = s.max_retries;
     if (s.retry_base_delay) document.getElementById("setting-base-delay").value = s.retry_base_delay;
+    if (s.split_size_mb) {
+      document.getElementById("setting-split-size-mb").value = s.split_size_mb;
+      splitLimitBytes = Number(s.split_size_mb) * 1024 * 1024;
+    }
+    if (s.auto_split_large_files !== undefined) {
+      document.getElementById("setting-auto-split").checked = Boolean(s.auto_split_large_files);
+      const uploadSplitBox = document.getElementById("auto-split-checkbox");
+      if (uploadSplitBox) uploadSplitBox.checked = Boolean(s.auto_split_large_files);
+    }
+    if (s.auto_clear_task_cache !== undefined) {
+      const clearBox = document.getElementById("setting-auto-clear-cache");
+      if (clearBox) clearBox.checked = Boolean(s.auto_clear_task_cache);
+    }
     if (s.auto_delete_local_on_finish !== undefined) {
       document.getElementById("setting-auto-delete").checked = s.auto_delete_local_on_finish;
+    }
+    const syncInput = document.getElementById("setting-sync-channel-id");
+    if (syncInput && s.sync_channel_id !== undefined) {
+      syncInput.value = s.sync_channel_id || "";
     }
   } catch (e) {
     console.error("Failed to load settings:", e);
   }
 }
 
+async function syncWithCloud() {
+  const input = document.getElementById("setting-sync-channel-id");
+  const btn = document.getElementById("btn-cloud-sync");
+  const statusEl = document.getElementById("cloud-sync-status");
+  const channelId = input ? input.value.trim() : "";
+
+  if (!channelId) {
+    showToast("Enter your Private Sync Channel/Group ID (e.g. -100...) first.", "warning");
+    if (input) input.focus();
+    return;
+  }
+
+  if (btn) {
+    btn.disabled = true;
+    btn.innerText = "⏳ Syncing with Telegram Cloud...";
+  }
+  if (statusEl) {
+    statusEl.style.color = "var(--text-secondary)";
+    statusEl.innerText = "Checking pinned cloud sync index...";
+  }
+
+  try {
+    const res = await fetch("/api/cloud-sync", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sync_channel_id: channelId })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.detail || `HTTP ${res.status}`);
+    }
+    if (input && data.channel_id) {
+      input.value = data.channel_id;
+    }
+    const msg = data.message || `Synced ${data.dialogs_count || 0} group(s)`;
+    if (statusEl) {
+      statusEl.style.color = "var(--accent-green)";
+      statusEl.innerText = `✅ ${msg}`;
+    }
+    showToast(msg, "success");
+    fetchDialogs(false);
+  } catch (e) {
+    if (statusEl) {
+      statusEl.style.color = "var(--accent-red)";
+      statusEl.innerText = `❌ ${e.message}`;
+    }
+    showToast(`Cloud sync failed: ${e.message}`, "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerText = "☁️ Save & Sync via Telegram Cloud";
+    }
+  }
+}
+
 async function saveSettings() {
+  const splitMb = parseInt(document.getElementById("setting-split-size-mb").value) || 1900;
+  const autoSplitVal = document.getElementById("setting-auto-split").checked;
+  const syncInput = document.getElementById("setting-sync-channel-id");
+  const parallelSockets = Math.max(1, Math.min(4, parseInt(document.getElementById("setting-parallel-sockets")?.value) || 3));
+  const simFiles = Math.max(1, Math.min(4, parseInt(document.getElementById("setting-simultaneous-files")?.value) || 1));
   const updates = {
     chunk_size_kb: parseInt(document.getElementById("setting-chunk-size").value),
     max_concurrent_chunks: parseInt(document.getElementById("setting-concurrent").value),
+    parallel_mtproto_sockets: parallelSockets,
+    max_simultaneous_files: simFiles,
+    include_filename_in_caption: Boolean(document.getElementById("setting-include-filename")?.checked ?? true),
+    strict_delivery_order: Boolean(document.getElementById("setting-strict-order")?.checked ?? true),
     max_retries: parseInt(document.getElementById("setting-max-retries").value),
     retry_base_delay: parseFloat(document.getElementById("setting-base-delay").value),
-    auto_delete_local_on_finish: document.getElementById("setting-auto-delete").checked
+    split_size_mb: splitMb,
+    auto_split_large_files: autoSplitVal,
+    auto_clear_task_cache: Boolean(document.getElementById("setting-auto-clear-cache")?.checked ?? true),
+    auto_delete_local_on_finish: document.getElementById("setting-auto-delete").checked,
+    sync_channel_id: syncInput ? syncInput.value.trim() : ""
   };
 
   try {
@@ -1354,6 +2443,11 @@ async function saveSettings() {
       body: JSON.stringify(updates)
     });
     if (!res.ok) throw new Error("Failed to save settings");
+    splitLimitBytes = splitMb * 1024 * 1024;
+    const uploadSplitBox = document.getElementById("auto-split-checkbox");
+    if (uploadSplitBox) uploadSplitBox.checked = autoSplitVal;
+    renderSelectedFiles();
+    checkStatus();
     showToast("Engine settings saved!", "success");
   } catch (e) {
     showToast(e.message, "error");

@@ -1,10 +1,16 @@
 package com.telegram.uploader.ui.screens
 
+import android.app.DatePickerDialog
+import android.content.Context
+import android.content.Intent
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -19,28 +25,122 @@ import androidx.compose.ui.unit.sp
 import androidx.work.*
 import com.telegram.uploader.data.db.AppDatabaseHelper
 import com.telegram.uploader.data.model.UploadTask
+import com.telegram.uploader.network.ProgressRequestBody
 import com.telegram.uploader.ui.components.formatBytes
 import com.telegram.uploader.ui.theme.*
+import com.telegram.uploader.utils.FileSplitter
+import com.telegram.uploader.utils.SessionReportWriter
 import com.telegram.uploader.worker.UploadWorker
 import kotlinx.coroutines.delay
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+
+private fun dateKeyForMs(ms: Long): String {
+    if (ms <= 0L) return ""
+    return SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(ms))
+}
+
+private fun offsetDateKey(offsetDays: Int): String {
+    val cal = Calendar.getInstance()
+    cal.add(Calendar.DAY_OF_YEAR, offsetDays)
+    return SimpleDateFormat("yyyy-MM-dd", Locale.US).format(cal.time)
+}
 
 @Composable
 fun QueueScreen() {
     val context = LocalContext.current
     val dbHelper = remember { AppDatabaseHelper.getInstance(context) }
     var tasks by remember { mutableStateOf(listOf<UploadTask>()) }
+    var isQueuePaused by remember { mutableStateOf(dbHelper.getSetting("queue_paused", "false") == "true") }
+    var searchQuery by remember { mutableStateOf("") }
+    var dateFilter by remember { mutableStateOf("all") } // all, today, yesterday, 7d, custom
+    var pickedDateKey by remember { mutableStateOf("") }
+    var statusFilter by remember { mutableStateOf("all") } // all, active, paused, failed, completed, cancelled
+    var alwaysShowActive by remember { mutableStateOf(true) }
+    var qosMbps by remember { mutableStateOf(dbHelper.getSetting("speed_limit_mbps", "0").toDoubleOrNull() ?: 0.0) }
+    var showReportsDialog by remember { mutableStateOf(false) }
 
     // Auto-refresh tasks every 1 second when active
     LaunchedEffect(Unit) {
         while (true) {
             tasks = dbHelper.getAllTasks()
+            isQueuePaused = dbHelper.getSetting("queue_paused", "false") == "true"
             delay(1000)
         }
     }
 
     val completedCount = tasks.count { it.status == "completed" }
     val activeCount = tasks.count { it.status == "uploading" || it.status == "pending" || it.status == "retrying" }
+    val queuedCount = tasks.count { it.status == "pending" || it.status == "retrying" }
+    val pausedCount = tasks.count { it.status == "paused" }
+    val failedCount = tasks.count { it.status == "failed" }
     val totalUploadedBytes = tasks.filter { it.status == "completed" }.sumOf { it.fileSize }
+
+    val todayKey = remember(tasks.size) { offsetDateKey(0) }
+    val yesterdayKey = remember(tasks.size) { offsetDateKey(-1) }
+    val sevenDaysCutoff = remember(tasks.size) {
+        Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -7) }.timeInMillis
+    }
+
+    val sortedTasks = remember(tasks, searchQuery, dateFilter, pickedDateKey, statusFilter, alwaysShowActive) {
+        val q = searchQuery.trim().lowercase()
+        tasks.filter { t ->
+            val isActive = t.status == "uploading" || itMatchesActive(t.status)
+            val statusOk = when (statusFilter) {
+                "active" -> isActive
+                "all" -> true
+                else -> t.status == statusFilter
+            }
+            val searchOk = q.isEmpty() ||
+                "${t.fileName} ${t.chatTitle} ${t.targetChat} ${t.caption} #${t.telegramMessageId ?: ""} ${t.id}".lowercase().contains(q)
+            val dateOk = if (dateFilter == "all" || (alwaysShowActive && isActive)) {
+                true
+            } else {
+                val ts = t.completedAt ?: t.createdAt
+                val dk = dateKeyForMs(ts)
+                when (dateFilter) {
+                    "today" -> dk == todayKey
+                    "yesterday" -> dk == yesterdayKey
+                    "7d" -> ts >= sevenDaysCutoff
+                    "custom" -> pickedDateKey.isEmpty() || dk == pickedDateKey
+                    else -> true
+                }
+            }
+            statusOk && searchOk && dateOk
+        }.sortedWith(
+            compareBy<UploadTask>(
+                {
+                    when (it.status) {
+                        "uploading" -> 0
+                        "retrying" -> 1
+                        "pending", "queued" -> 2
+                        "paused" -> 3
+                        "failed" -> 4
+                        "completed" -> 5
+                        "cancelled" -> 6
+                        else -> 7
+                    }
+                },
+                { -it.id }
+            )
+        )
+    }
+
+    fun pauseAllUploads() {
+        val count = UploadWorker.pauseAll(context, dbHelper)
+        isQueuePaused = true
+        tasks = dbHelper.getAllTasks()
+        Toast.makeText(context, "Paused $count upload(s). Safe to shift or finish later!", Toast.LENGTH_SHORT).show()
+    }
+
+    fun resumeAllUploads() {
+        val count = UploadWorker.resumeAll(context, dbHelper)
+        isQueuePaused = false
+        tasks = dbHelper.getAllTasks()
+        Toast.makeText(context, "Resuming $count upload(s)!", Toast.LENGTH_SHORT).show()
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -56,10 +156,10 @@ fun QueueScreen() {
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 StatBox(
-                    label = "Active",
-                    value = activeCount.toString(),
-                    sub = "In queue",
-                    color = TelegramLightBlue,
+                    label = if (pausedCount > 0 && activeCount == 0) "Paused" else "Active",
+                    value = if (pausedCount > 0 && activeCount == 0) pausedCount.toString() else activeCount.toString(),
+                    sub = if (pausedCount > 0) "$pausedCount paused" else "In queue",
+                    color = if (pausedCount > 0 && activeCount == 0) AccentPurple else TelegramLightBlue,
                     modifier = Modifier.weight(1f)
                 )
                 StatBox(
@@ -79,39 +179,256 @@ fun QueueScreen() {
             }
         }
 
-        // Header with Refresh & Clear
+        // Header with Pause All / Resume All / Refresh / Clear
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Upload Queue (${tasks.size})",
-                    color = TextPrimary,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(
-                        onClick = { tasks = dbHelper.getAllTasks() },
-                        shape = RoundedCornerShape(6.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                    ) {
-                        Text("🔄 Refresh", fontSize = 11.sp, color = TelegramLightBlue)
-                    }
-                    if (completedCount > 0) {
-                        Button(
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Upload Queue (${tasks.size} total • $completedCount done)",
+                        color = TextPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedButton(
                             onClick = {
-                                dbHelper.clearCompletedTasks()
                                 tasks = dbHelper.getAllTasks()
+                                isQueuePaused = dbHelper.getSetting("queue_paused", "false") == "true"
                             },
-                            colors = ButtonDefaults.buttonColors(containerColor = TelegramSecondaryBg),
                             shape = RoundedCornerShape(6.dp),
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                         ) {
-                            Text("Clear Finished", fontSize = 11.sp, color = TextSecondary)
+                            Text("🔄 Refresh", fontSize = 11.sp, color = TelegramLightBlue)
                         }
+                        if (completedCount > 0) {
+                            Button(
+                                onClick = {
+                                    dbHelper.clearCompletedTasks()
+                                    tasks = dbHelper.getAllTasks()
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = TelegramSecondaryBg),
+                                shape = RoundedCornerShape(6.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text("Clear Finished", fontSize = 11.sp, color = TextSecondary)
+                            }
+                        }
+                    }
+                }
+
+                if (failedCount > 0) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                val retried = dbHelper.retryAllFailedTasks()
+                                UploadWorker.clearPauseFlags()
+                                dbHelper.saveSetting("queue_paused", "false")
+                                UploadWorker.enqueueWork(context)
+                                tasks = dbHelper.getAllTasks()
+                                Toast.makeText(context, "Retrying $retried failed upload(s)...", Toast.LENGTH_SHORT).show()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentAmber.copy(alpha = 0.25f)),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text("↻ Retry Failed ($failedCount)", fontSize = 12.sp, color = AccentAmber)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val failedTasks = dbHelper.getFailedTasks()
+                                failedTasks.forEach { FileSplitter.cleanupCachedSplitUri(context, it.uriString) }
+                                val removed = dbHelper.clearFailedTasks()
+                                tasks = dbHelper.getAllTasks()
+                                Toast.makeText(context, "Cleared $removed failed item(s)", Toast.LENGTH_SHORT).show()
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text("🗑 Clear Failed ($failedCount)", fontSize = 12.sp, color = AccentRed)
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { pauseAllUploads() },
+                        enabled = !isQueuePaused || activeCount > 0,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = if (isQueuePaused && activeCount == 0) "⏸ Paused" else "⏸ Pause All",
+                            fontSize = 12.sp,
+                            color = AccentAmber,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Button(
+                        onClick = { resumeAllUploads() },
+                        enabled = isQueuePaused || pausedCount > 0,
+                        colors = ButtonDefaults.buttonColors(containerColor = TelegramBlue),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = if (pausedCount > 0) "▶ Resume All ($pausedCount)" else "▶ Resume All",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                // Live QoS, Cancel Queued & Session Reports Bar
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (queuedCount > 0) {
+                        OutlinedButton(
+                            onClick = {
+                                val cancelled = dbHelper.cancelQueuedTasks()
+                                tasks = dbHelper.getAllTasks()
+                                Toast.makeText(context, "Cancelled $cancelled queued upload(s).", Toast.LENGTH_SHORT).show()
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("✕ Cancel Queued ($queuedCount)", fontSize = 11.sp, color = AccentRed)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            if (tasks.isNotEmpty()) {
+                                val sid = dbHelper.getLatestSessionId().ifEmpty { SessionReportWriter.makeSessionId() }
+                                val sTasks = if (sid.startsWith("session_") && dbHelper.getTasksBySession(sid).isNotEmpty()) {
+                                    dbHelper.getTasksBySession(sid)
+                                } else tasks
+                                SessionReportWriter.writeSessionReport(context, sid, sTasks)
+                            }
+                            showReportsDialog = true
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("📄 Session Reports", fontSize = 11.sp, color = TelegramLightBlue)
+                    }
+                }
+
+                // Live QoS Speed Limit Chips
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("🚦 QoS:", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    listOf(0.0 to "∞ Max", 1.0 to "1 MB/s", 2.0 to "2 MB/s", 5.0 to "5 MB/s", 10.0 to "10 MB/s").forEach { (limit, label) ->
+                        FilterChip(
+                            selected = qosMbps == limit,
+                            onClick = {
+                                qosMbps = limit
+                                dbHelper.saveSetting("speed_limit_mbps", limit.toString())
+                                ProgressRequestBody.maxBytesPerSecond = if (limit > 0.0) (limit * 1024.0 * 1024.0).toLong() else 0L
+                                Toast.makeText(context, if (limit > 0.0) "QoS limit: $label" else "QoS: Unlimited", Toast.LENGTH_SHORT).show()
+                            },
+                            label = { Text(label, fontSize = 10.sp) }
+                        )
+                    }
+                }
+
+                // Search Bar + Date Chips + Status Chips
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("🔍 Search filename, group, or #msg ID...", fontSize = 12.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp)
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("all" to "All Dates", "today" to "Today", "yesterday" to "Yesterday", "7d" to "7 Days").forEach { (key, label) ->
+                        FilterChip(
+                            selected = dateFilter == key,
+                            onClick = {
+                                dateFilter = key
+                                if (key != "custom") pickedDateKey = ""
+                            },
+                            label = { Text(label, fontSize = 10.sp) }
+                        )
+                    }
+                    FilterChip(
+                        selected = dateFilter == "custom",
+                        onClick = {
+                            val cal = Calendar.getInstance()
+                            DatePickerDialog(
+                                context,
+                                { _, year, month, day ->
+                                    pickedDateKey = String.format(Locale.US, "%04d-%02d-%02d", year, month + 1, day)
+                                    dateFilter = "custom"
+                                },
+                                cal.get(Calendar.YEAR),
+                                cal.get(Calendar.MONTH),
+                                cal.get(Calendar.DAY_OF_MONTH)
+                            ).show()
+                        },
+                        label = { Text(if (pickedDateKey.isNotEmpty()) "📅 $pickedDateKey" else "📅 Date", fontSize = 10.sp) }
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("all" to "All", "active" to "Active", "paused" to "Paused", "failed" to "Failed", "completed" to "Done", "cancelled" to "Cancelled").forEach { (key, label) ->
+                        FilterChip(
+                            selected = statusFilter == key,
+                            onClick = { statusFilter = key },
+                            label = { Text(label, fontSize = 10.sp) }
+                        )
+                    }
+                }
+
+                if (isQueuePaused || pausedCount > 0) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = AccentPurple.copy(alpha = 0.14f)),
+                        shape = RoundedCornerShape(8.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, AccentPurple.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = if (pausedCount > 0) {
+                                "⏸ $pausedCount upload(s) paused — completed files remain delivered. Tap ▶ Resume whenever you're ready."
+                            } else {
+                                "⏸ Queue is paused — tap ▶ Resume Queue to allow uploads to start."
+                            },
+                            color = TextPrimary,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(10.dp)
+                        )
                     }
                 }
             }
@@ -134,24 +451,93 @@ fun QueueScreen() {
                 }
             }
         } else {
-            items(tasks, key = { it.id }) { task ->
+            items(sortedTasks, key = { it.id }) { task ->
                 TaskCard(
                     task = task,
+                    onPause = {
+                        UploadWorker.requestPauseTask(task.id)
+                        dbHelper.pauseTask(task.id)
+                        tasks = dbHelper.getAllTasks()
+                        Toast.makeText(context, "Paused ${task.fileName}", Toast.LENGTH_SHORT).show()
+                    },
+                    onResume = {
+                        UploadWorker.clearPauseFlags(task.id)
+                        dbHelper.saveSetting("queue_paused", "false")
+                        dbHelper.resumeTask(task.id)
+                        isQueuePaused = false
+                        UploadWorker.enqueueWork(context)
+                        tasks = dbHelper.getAllTasks()
+                        Toast.makeText(context, "Resuming ${task.fileName}", Toast.LENGTH_SHORT).show()
+                    },
                     onCancel = {
+                        UploadWorker.requestPauseTask(task.id)
                         dbHelper.deleteTask(task.id)
+                        FileSplitter.cleanupCachedSplitUri(context, task.uriString)
                         tasks = dbHelper.getAllTasks()
                     },
                     onRetry = {
+                        UploadWorker.clearPauseFlags(task.id)
+                        dbHelper.saveSetting("queue_paused", "false")
                         dbHelper.resetTaskForRetry(task.id)
-                        val constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
-                        val req = OneTimeWorkRequestBuilder<UploadWorker>().setConstraints(constraints).build()
-                        WorkManager.getInstance(context).enqueueUniqueWork(UploadWorker.WORK_NAME, ExistingWorkPolicy.REPLACE, req)
+                        isQueuePaused = false
+                        UploadWorker.enqueueWork(context)
                         tasks = dbHelper.getAllTasks()
+                    },
+                    onSkipHold = {
+                        dbHelper.setSkipOrderHold(task.id, true)
+                        tasks = dbHelper.getAllTasks()
+                        Toast.makeText(context, "Released delivery-order hold", Toast.LENGTH_SHORT).show()
                     }
                 )
             }
         }
     }
+
+    if (showReportsDialog) {
+        val reportsList = remember(showReportsDialog, tasks.size) { SessionReportWriter.listReports(context) }
+        AlertDialog(
+            onDismissRequest = { showReportsDialog = false },
+            title = { Text("📄 Upload Session Reports", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (reportsList.isEmpty()) {
+                        Text("No session reports generated yet.", color = TextSecondary, fontSize = 12.sp)
+                    } else {
+                        reportsList.take(8).forEach { rep ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(rep.sessionId, color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(rep.summaryLine, color = TextSecondary, fontSize = 10.sp)
+                                }
+                                TextButton(onClick = {
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_SUBJECT, "Upload Report: ${rep.sessionId}")
+                                        putExtra(Intent.EXTRA_TEXT, rep.txtFile.readText())
+                                    }
+                                    context.startActivity(Intent.createChooser(shareIntent, "Share Upload Report"))
+                                }) {
+                                    Text("Share", color = TelegramLightBlue, fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showReportsDialog = false }) { Text("Close", color = TelegramLightBlue) }
+            },
+            containerColor = TelegramCardBg
+        )
+    }
+}
+
+private fun itMatchesActive(status: String): Boolean {
+    return status == "pending" || status == "queued" || status == "retrying"
 }
 
 @Composable
@@ -179,13 +565,17 @@ private fun StatBox(
 @Composable
 private fun TaskCard(
     task: UploadTask,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
     onCancel: () -> Unit,
-    onRetry: () -> Unit
+    onRetry: () -> Unit,
+    onSkipHold: () -> Unit
 ) {
     val statusColor = when (task.status) {
         "completed" -> AccentGreen
         "uploading" -> TelegramBlue
         "retrying" -> AccentAmber
+        "paused" -> AccentPurple
         "failed" -> AccentRed
         else -> TextSecondary
     }
@@ -197,10 +587,19 @@ private fun TaskCard(
         else -> "📄"
     }
 
+    val isUploading = task.status == "uploading"
+    val borderStroke = if (isUploading) {
+        androidx.compose.foundation.BorderStroke(1.5.dp, TelegramBlue)
+    } else {
+        androidx.compose.foundation.BorderStroke(1.dp, TelegramBorder)
+    }
+
     Card(
-        colors = CardDefaults.cardColors(containerColor = TelegramCardBg),
+        colors = CardDefaults.cardColors(
+            containerColor = if (isUploading) TelegramBlue.copy(alpha = 0.08f) else TelegramCardBg
+        ),
         shape = RoundedCornerShape(10.dp),
-        border = androidx.compose.foundation.BorderStroke(1.dp, TelegramBorder),
+        border = borderStroke,
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
@@ -234,7 +633,7 @@ private fun TaskCard(
 
                 // Status Badge
                 Text(
-                    text = task.status.uppercase(),
+                    text = if (isUploading) "📌 UPLOADING NOW" else task.status.uppercase(),
                     color = statusColor,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
@@ -273,6 +672,24 @@ private fun TaskCard(
                 )
 
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (task.status == "uploading" || task.status == "pending" || task.status == "retrying") {
+                        TextButton(
+                            onClick = onPause,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            modifier = Modifier.height(26.dp)
+                        ) {
+                            Text("⏸ Pause", fontSize = 11.sp, color = AccentAmber)
+                        }
+                    } else if (task.status == "paused") {
+                        TextButton(
+                            onClick = onResume,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            modifier = Modifier.height(26.dp)
+                        ) {
+                            Text("▶ Resume", fontSize = 11.sp, color = TelegramLightBlue)
+                        }
+                    }
+
                     if (task.status == "failed" || task.status == "retrying") {
                         TextButton(
                             onClick = onRetry,
@@ -280,6 +697,15 @@ private fun TaskCard(
                             modifier = Modifier.height(26.dp)
                         ) {
                             Text("Retry", fontSize = 11.sp, color = TelegramLightBlue)
+                        }
+                    }
+                    if (task.status == "retrying" && !task.skipOrderHold) {
+                        TextButton(
+                            onClick = onSkipHold,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            modifier = Modifier.height(26.dp)
+                        ) {
+                            Text("⏭ Skip", fontSize = 11.sp, color = AccentAmber)
                         }
                     }
 
@@ -302,8 +728,14 @@ private fun TaskCard(
                 }
             }
 
-            // Error notice if retrying or failed
-            if (!task.errorMessage.isNullOrEmpty() && task.status != "completed") {
+            if (task.status == "paused") {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "⏸ Paused — ready to resume whenever you're ready",
+                    color = AccentPurple,
+                    fontSize = 10.sp
+                )
+            } else if (!task.errorMessage.isNullOrEmpty() && task.status != "completed") {
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
                     text = "⚡ ${task.errorMessage} (Attempt ${task.retryCount}/${task.maxRetries})",

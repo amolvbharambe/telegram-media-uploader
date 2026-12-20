@@ -25,12 +25,24 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "phone": None,
     "auth_mode": "bot",  # "bot" or "user"
     "chunk_size_kb": 512,  # 128, 256, 512
-    "max_concurrent_chunks": 3,
+    "max_concurrent_chunks": 4,
+    "parallel_mtproto_sockets": 3,  # 1-4 parallel MTProto TCP senders per file
+    "max_simultaneous_files": 1,  # 1-4 concurrent files uploading at once
+    "speed_limit_mbps": 0.0,  # 0 = unlimited, >0 = live QoS cap in MB/s
+    "strict_delivery_order": True,  # Keep Telegram chat order even after retries
+    "include_filename_in_caption": True,  # Always show filename in Telegram caption
+    "default_target_chat": "",
+    "default_chat_title": "",
     "max_retries": 10,
     "retry_base_delay": 2.0,
     "retry_max_delay": 60.0,
     "auto_resume_on_startup": True,
+    "queue_paused": False,
     "auto_delete_local_on_finish": False,
+    "auto_clear_task_cache": True,
+    "auto_split_large_files": True,
+    "split_size_mb": 1900,
+    "sync_channel_id": "",
     "host": "0.0.0.0",
     "port": 8080
 }
@@ -69,3 +81,28 @@ def save_config(new_config: Dict[str, Any]) -> Dict[str, Any]:
     return cfg
 
 DB_PATH = DB_DIR / "uploader.db"
+
+
+def resolve_uploads_path(stored_path: str) -> str:
+    """Resolves moved/migrated data/uploads paths against the active UPLOADS_DIR."""
+    if not stored_path:
+        return stored_path
+    if os.path.exists(stored_path):
+        return stored_path
+    normalized = stored_path.replace("\\", "/")
+    marker = "/data/uploads/"
+    alt_marker = "/uploads/"
+    rel = None
+    if marker in normalized:
+        rel = normalized.split(marker, 1)[1].lstrip("/")
+    elif normalized.startswith("uploads/"):
+        rel = normalized[len("uploads/"):].lstrip("/")
+    elif alt_marker in normalized:
+        candidate_rel = normalized.split(alt_marker, 1)[1].lstrip("/")
+        if candidate_rel and (UPLOADS_DIR / candidate_rel).exists():
+            rel = candidate_rel
+    if rel:
+        candidate = UPLOADS_DIR / rel
+        if candidate.exists():
+            return str(candidate)
+    return stored_path

@@ -4,21 +4,25 @@ import time
 from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import List, Optional, Dict, Any, Set
-from .config import DB_PATH
+from .config import DB_PATH, resolve_uploads_path
 
 _db_initialized = False
+_wal_configured = False
+_wal_db_path: Optional[Path] = None
 
 @asynccontextmanager
 async def get_connection():
-    global _db_initialized
+    global _db_initialized, _wal_configured, _wal_db_path
     async with aiosqlite.connect(DB_PATH) as conn:
         conn.row_factory = aiosqlite.Row
         await conn.execute("PRAGMA foreign_keys = ON;")
-        await conn.execute("PRAGMA journal_mode = WAL;")
+        await conn.execute("PRAGMA synchronous = NORMAL;")
+        if not _wal_configured or _wal_db_path != DB_PATH:
+            await conn.execute("PRAGMA journal_mode = WAL;")
+            _wal_configured = True
+            _wal_db_path = DB_PATH
         if not _db_initialized:
-            cursor = await conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='tasks'")
-            if not await cursor.fetchone():
-                await _create_tables(conn)
+            await _create_tables(conn)
             _db_initialized = True
         yield conn
 
@@ -66,9 +70,39 @@ async def _create_tables(conn: aiosqlite.Connection):
             title TEXT NOT NULL,
             username TEXT,
             type TEXT DEFAULT 'group',
+            migrated_to TEXT,
+            hidden INTEGER DEFAULT 0,
             updated_at REAL NOT NULL
         );
     """)
+    await conn.execute("""
+        CREATE TABLE IF NOT EXISTS synced_files (
+            target_chat TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            file_size INTEGER NOT NULL,
+            original_file_size INTEGER,
+            message_id INTEGER,
+            completed_at TEXT,
+            synced_at REAL NOT NULL,
+            PRIMARY KEY (target_chat, file_name, file_size)
+        );
+    """)
+    cursor_tasks = await conn.execute("PRAGMA table_info(tasks);")
+    task_cols = {row["name"] for row in await cursor_tasks.fetchall()}
+    if "original_file_size" not in task_cols:
+        await conn.execute("ALTER TABLE tasks ADD COLUMN original_file_size INTEGER;")
+    if "session_id" not in task_cols:
+        await conn.execute("ALTER TABLE tasks ADD COLUMN session_id TEXT;")
+    if "sequence_order" not in task_cols:
+        await conn.execute("ALTER TABLE tasks ADD COLUMN sequence_order INTEGER DEFAULT 0;")
+    if "skip_order_hold" not in task_cols:
+        await conn.execute("ALTER TABLE tasks ADD COLUMN skip_order_hold INTEGER DEFAULT 0;")
+    cursor = await conn.execute("PRAGMA table_info(known_dialogs);")
+    cols = {row["name"] for row in await cursor.fetchall()}
+    if "migrated_to" not in cols:
+        await conn.execute("ALTER TABLE known_dialogs ADD COLUMN migrated_to TEXT;")
+    if "hidden" not in cols:
+        await conn.execute("ALTER TABLE known_dialogs ADD COLUMN hidden INTEGER DEFAULT 0;")
     await conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);")
     await conn.execute("CREATE INDEX IF NOT EXISTS idx_task_parts_task ON task_parts(task_id);")
     await conn.commit()
@@ -77,6 +111,16 @@ async def init_db():
     """Initializes the database tables and indexes."""
     async with get_connection() as conn:
         await _create_tables(conn)
+
+
+async def checkpoint_db():
+    """Flushes SQLite WAL journal into the main DB file for clean restarts and backups."""
+    try:
+        async with get_connection() as conn:
+            await conn.commit()
+            await conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    except Exception:
+        pass
 
 async def create_task(
     file_path: str,
@@ -90,25 +134,30 @@ async def create_task(
     force_document: bool = False,
     chunk_size: int = 524288,
     total_parts: int = 1,
-    max_retries: int = 10
+    max_retries: int = 10,
+    original_file_size: Optional[int] = None,
+    session_id: Optional[str] = None,
+    sequence_order: int = 0,
 ) -> int:
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    orig_size = int(original_file_size) if original_file_size else int(file_size)
     async with get_connection() as conn:
         cursor = await conn.execute(
             """
             INSERT INTO tasks (
-                file_path, file_name, file_size, file_id,
+                file_path, file_name, file_size, original_file_size, file_id,
                 target_chat, chat_title, caption, media_type,
                 force_document, chunk_size, total_parts,
                 completed_parts, bytes_uploaded, status,
-                retry_count, max_retries, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'queued', 0, ?, ?, ?)
+                retry_count, max_retries, session_id, sequence_order, skip_order_hold,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'queued', 0, ?, ?, ?, 0, ?, ?)
             """,
             (
-                file_path, file_name, file_size, file_id,
+                file_path, file_name, file_size, orig_size, file_id,
                 target_chat, chat_title, caption, media_type,
                 1 if force_document else 0, chunk_size, total_parts,
-                max_retries, now, now
+                max_retries, session_id, int(sequence_order or 0), now, now
             )
         )
         task_id = cursor.lastrowid
@@ -125,23 +174,47 @@ async def get_task(task_id: int) -> Optional[Dict[str, Any]]:
 
 async def list_tasks(
     status: Optional[str] = None,
-    limit: int = 100,
+    limit: Optional[int] = None,
     offset: int = 0
 ) -> List[Dict[str, Any]]:
+    order_clause = """
+        CASE status
+            WHEN 'uploading' THEN 0
+            WHEN 'retrying' THEN 1
+            WHEN 'queued' THEN 2
+            WHEN 'pending' THEN 3
+            WHEN 'paused' THEN 4
+            WHEN 'failed' THEN 5
+            WHEN 'completed' THEN 6
+            WHEN 'cancelled' THEN 7
+            ELSE 8
+        END ASC, id DESC
+    """
+    use_limit = limit is not None and limit > 0
     async with get_connection() as conn:
         if status:
-            cursor = await conn.execute(
-                "SELECT * FROM tasks WHERE status = ? ORDER BY id DESC LIMIT ? OFFSET ?",
-                (status, limit, offset)
-            )
+            if use_limit:
+                cursor = await conn.execute(
+                    "SELECT * FROM tasks WHERE status = ? ORDER BY id DESC LIMIT ? OFFSET ?",
+                    (status, limit, offset)
+                )
+            else:
+                cursor = await conn.execute(
+                    "SELECT * FROM tasks WHERE status = ? ORDER BY id DESC",
+                    (status,)
+                )
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
 
-        # When listing all tasks at offset 0, always include all active/non-completed tasks
-        # plus recent completed/cancelled tasks up to the limit so active work never hides.
-        if offset == 0:
+        # Return every task (including all completed/cancelled history) by default
+        # so finished uploads never disappear past 100 rows. Active uploading task stays pinned first.
+        if not use_limit:
             cursor = await conn.execute(
-                """
+                f"SELECT * FROM tasks ORDER BY {order_clause}"
+            )
+        elif offset == 0:
+            cursor = await conn.execute(
+                f"""
                 SELECT * FROM (
                     SELECT * FROM tasks WHERE status NOT IN ('completed', 'cancelled')
                     UNION
@@ -149,29 +222,70 @@ async def list_tasks(
                         SELECT * FROM tasks ORDER BY id DESC LIMIT ?
                     )
                 )
-                ORDER BY id DESC
+                ORDER BY {order_clause}
                 """,
                 (limit,)
             )
         else:
             cursor = await conn.execute(
-                "SELECT * FROM tasks ORDER BY id DESC LIMIT ? OFFSET ?",
+                f"SELECT * FROM tasks ORDER BY {order_clause} LIMIT ? OFFSET ?",
                 (limit, offset)
             )
         rows = await cursor.fetchall()
         return [dict(row) for row in rows]
 
-async def get_completed_tasks_by_chat(target_chat: str) -> List[Dict[str, Any]]:
+async def get_chat_aliases(target_chat: str) -> List[str]:
+    """Returns target_chat plus any pre-/post-migration dialog IDs linked via migrated_to."""
+    clean = str(target_chat).strip()
+    aliases = {clean}
     async with get_connection() as conn:
         cursor = await conn.execute(
-            """SELECT id, file_name, file_size, target_chat, chat_title, message_id, completed_at
+            "SELECT id, migrated_to FROM known_dialogs WHERE id = ? OR migrated_to = ?",
+            (clean, clean),
+        )
+        for row in await cursor.fetchall():
+            if row["id"]:
+                aliases.add(str(row["id"]))
+            if row["migrated_to"]:
+                aliases.add(str(row["migrated_to"]))
+    return list(aliases)
+
+async def get_completed_tasks_by_chat(target_chat: str) -> List[Dict[str, Any]]:
+    aliases = await get_chat_aliases(target_chat)
+    async with get_connection() as conn:
+        clauses = []
+        params: List[str] = []
+        for alias in aliases:
+            clauses.append("(target_chat = ? OR target_chat LIKE ?)")
+            params.extend([alias, f"%{alias}%"])
+        where_sql = " OR ".join(clauses) if clauses else "(target_chat = ?)"
+        if not params:
+            params = [str(target_chat)]
+        cursor = await conn.execute(
+            f"""SELECT id, file_name, file_size, original_file_size, target_chat, chat_title, message_id, completed_at
                FROM tasks
-               WHERE status = 'completed' AND (target_chat = ? OR target_chat LIKE ?)
+               WHERE status = 'completed' AND ({where_sql})
                ORDER BY id DESC""",
-            (str(target_chat), f"%{target_chat}%")
+            tuple(params)
         )
         rows = await cursor.fetchall()
-        return [dict(row) for row in rows]
+        results = [dict(row) for row in rows]
+        seen = {(str(r.get("file_name") or "").strip().lower(), int(r.get("file_size") or 0)) for r in results}
+        cursor_synced = await conn.execute(
+            f"""SELECT NULL AS id, file_name, file_size, original_file_size, target_chat,
+                       '' AS chat_title, message_id, completed_at
+                FROM synced_files
+                WHERE {where_sql}
+                ORDER BY synced_at DESC""",
+            tuple(params)
+        )
+        for srow in await cursor_synced.fetchall():
+            item = dict(srow)
+            key = (str(item.get("file_name") or "").strip().lower(), int(item.get("file_size") or 0))
+            if key not in seen:
+                seen.add(key)
+                results.append(item)
+        return results
 
 async def update_task_status(
     task_id: int,
@@ -213,32 +327,44 @@ async def update_task_status(
         )
         await conn.commit()
 
-async def record_part_upload(task_id: int, part_index: int, part_size: int, timestamp: float):
-    """Records that a part has been uploaded and updates tasks totals."""
+async def record_parts_batch(
+    task_id: int,
+    parts: List[tuple],
+    completed_count: Optional[int] = None,
+    bytes_uploaded: Optional[int] = None,
+):
+    """Records a batch of completed chunks in a single SQLite WAL transaction."""
+    if not parts:
+        return
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     async with get_connection() as conn:
-        await conn.execute(
+        await conn.executemany(
             """
             INSERT OR IGNORE INTO task_parts (task_id, part_index, part_size, uploaded_at)
             VALUES (?, ?, ?, ?)
             """,
-            (task_id, part_index, part_size, timestamp)
+            [(task_id, p_idx, p_sz, ts) for p_idx, p_sz, ts in parts],
         )
-        cursor = await conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(part_size), 0) FROM task_parts WHERE task_id = ?",
-            (task_id,)
-        )
-        completed_count, bytes_uploaded = await cursor.fetchone()
-        
+        if completed_count is None or bytes_uploaded is None:
+            cursor = await conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(part_size), 0) FROM task_parts WHERE task_id = ?",
+                (task_id,)
+            )
+            completed_count, bytes_uploaded = await cursor.fetchone()
+
         await conn.execute(
             """
-            UPDATE tasks 
+            UPDATE tasks
             SET completed_parts = ?, bytes_uploaded = ?, updated_at = ?
             WHERE id = ?
             """,
             (completed_count, bytes_uploaded, now, task_id)
         )
         await conn.commit()
+
+async def record_part_upload(task_id: int, part_index: int, part_size: int, timestamp: float):
+    """Records that a part has been uploaded and updates tasks totals."""
+    await record_parts_batch(task_id, [(part_index, part_size, timestamp)])
 
 async def get_completed_parts(task_id: int) -> Set[int]:
     """Returns set of part_indexes already uploaded for this task."""
@@ -332,24 +458,150 @@ async def get_protected_upload_paths() -> Set[str]:
         for row in rows:
             raw_path = row["file_path"]
             if raw_path:
+                resolved_raw = resolve_uploads_path(str(raw_path))
                 try:
-                    protected.add(str(Path(raw_path).resolve()))
+                    protected.add(str(Path(resolved_raw).resolve()))
                 except Exception:
-                    protected.add(str(raw_path))
+                    protected.add(resolved_raw)
         return protected
 
 async def get_pending_or_resumable_tasks() -> List[Dict[str, Any]]:
-    """Returns tasks that should be processed (queued, uploading that was interrupted, or retrying)."""
+    """Returns tasks that should be processed in strict sequence_order/id order."""
     async with get_connection() as conn:
         cursor = await conn.execute(
             """
             SELECT * FROM tasks 
             WHERE status IN ('queued', 'uploading', 'retrying')
-            ORDER BY id ASC
+            ORDER BY CASE WHEN COALESCE(sequence_order, 0) > 0 THEN sequence_order ELSE id END ASC, id ASC
             """
         )
         rows = await cursor.fetchall()
         return [dict(row) for row in rows]
+
+
+async def cancel_queued_tasks() -> List[Dict[str, Any]]:
+    """Cancels all queued and waiting-to-retry tasks (never deletes originals; returns rows for staging cleanup)."""
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    async with get_connection() as conn:
+        cursor = await conn.execute(
+            "SELECT * FROM tasks WHERE status IN ('queued', 'retrying')"
+        )
+        rows = [dict(r) for r in await cursor.fetchall()]
+        if rows:
+            await conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'cancelled', updated_at = ?, next_retry_at = 0
+                WHERE status IN ('queued', 'retrying')
+                """,
+                (now,),
+            )
+            await conn.commit()
+        return rows
+
+
+async def set_skip_order_hold(task_id: int, skip: bool = True) -> bool:
+    """Marks a task so strict delivery order stops blocking later uploads behind it."""
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    async with get_connection() as conn:
+        cursor = await conn.execute(
+            "UPDATE tasks SET skip_order_hold = ?, updated_at = ? WHERE id = ?",
+            (1 if skip else 0, now, task_id),
+        )
+        await conn.commit()
+        return cursor.rowcount > 0
+
+
+async def get_tasks_by_session(session_id: str) -> List[Dict[str, Any]]:
+    async with get_connection() as conn:
+        cursor = await conn.execute(
+            "SELECT * FROM tasks WHERE session_id = ? ORDER BY sequence_order ASC, id ASC",
+            (session_id,),
+        )
+        rows = await cursor.fetchall()
+        return [dict(r) for r in rows]
+
+
+async def get_latest_session_id() -> Optional[str]:
+    async with get_connection() as conn:
+        cursor = await conn.execute(
+            "SELECT session_id FROM tasks WHERE session_id IS NOT NULL AND session_id != '' ORDER BY id DESC LIMIT 1"
+        )
+        row = await cursor.fetchone()
+        return row["session_id"] if row else None
+
+
+async def has_earlier_blocking_task(task: Dict[str, Any]) -> bool:
+    """
+    Returns True if an earlier task in the same session (or overall if no session_id)
+    is still queued/uploading/retrying and has NOT had skip_order_hold enabled.
+    """
+    task_id = int(task["id"])
+    seq = int(task.get("sequence_order") or 0)
+    sid = (task.get("session_id") or "").strip()
+    async with get_connection() as conn:
+        if sid and seq > 0:
+            cursor = await conn.execute(
+                """
+                SELECT 1 FROM tasks
+                WHERE session_id = ?
+                  AND id != ?
+                  AND status IN ('queued', 'uploading', 'retrying')
+                  AND COALESCE(skip_order_hold, 0) = 0
+                  AND (COALESCE(sequence_order, 0) < ? OR (COALESCE(sequence_order, 0) = ? AND id < ?))
+                LIMIT 1
+                """,
+                (sid, task_id, seq, seq, task_id),
+            )
+        else:
+            cursor = await conn.execute(
+                """
+                SELECT 1 FROM tasks
+                WHERE id < ?
+                  AND status IN ('queued', 'uploading', 'retrying')
+                  AND COALESCE(skip_order_hold, 0) = 0
+                LIMIT 1
+                """,
+                (task_id,),
+            )
+        return (await cursor.fetchone()) is not None
+
+async def pause_all_active_tasks() -> int:
+    """Marks all uploading, queued, and retrying tasks as paused while preserving uploaded parts."""
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    async with get_connection() as conn:
+        cursor = await conn.execute(
+            """
+            UPDATE tasks
+            SET status = 'paused',
+                error_message = NULL,
+                next_retry_at = NULL,
+                updated_at = ?
+            WHERE status IN ('queued', 'uploading', 'retrying')
+            """,
+            (now,)
+        )
+        await conn.commit()
+        return cursor.rowcount
+
+async def resume_all_paused_tasks() -> int:
+    """Re-queues all paused tasks so they resume cleanly from their last saved chunk."""
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    async with get_connection() as conn:
+        cursor = await conn.execute(
+            """
+            UPDATE tasks
+            SET status = 'queued',
+                error_message = NULL,
+                next_retry_at = 0,
+                retry_count = 0,
+                updated_at = ?
+            WHERE status = 'paused'
+            """,
+            (now,)
+        )
+        await conn.commit()
+        return cursor.rowcount
 
 async def get_dashboard_stats() -> Dict[str, Any]:
     async with get_connection() as conn:
@@ -366,35 +618,106 @@ async def get_dashboard_stats() -> Dict[str, Any]:
         row = await cursor.fetchone()
         return dict(row)
 
-async def save_known_dialog(dialog_id: str, title: str, username: Optional[str] = None, d_type: str = "group") -> None:
+async def save_known_dialog(
+    dialog_id: str,
+    title: str,
+    username: Optional[str] = None,
+    d_type: str = "group",
+    unhide: bool = False,
+) -> None:
     """Saves or updates a Telegram dialog/group in persistent SQLite storage."""
     async with get_connection() as conn:
+        if unhide:
+            await conn.execute("""
+                INSERT INTO known_dialogs (id, title, username, type, hidden, updated_at)
+                VALUES (?, ?, ?, ?, 0, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    title = excluded.title,
+                    username = COALESCE(excluded.username, known_dialogs.username),
+                    type = excluded.type,
+                    hidden = 0,
+                    updated_at = excluded.updated_at
+            """, (str(dialog_id), title, username, d_type, time.time()))
+        else:
+            await conn.execute("""
+                INSERT INTO known_dialogs (id, title, username, type, hidden, updated_at)
+                VALUES (?, ?, ?, ?, 0, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    title = excluded.title,
+                    username = COALESCE(excluded.username, known_dialogs.username),
+                    type = excluded.type,
+                    updated_at = excluded.updated_at
+            """, (str(dialog_id), title, username, d_type, time.time()))
+        await conn.commit()
+
+async def hide_known_dialog(dialog_id: str) -> None:
+    """Marks a dialog hidden so it does not appear in dropdowns or get re-seeded from tasks history."""
+    aliases = await get_chat_aliases(dialog_id)
+    now = time.time()
+    async with get_connection() as conn:
+        for cid in aliases:
+            await conn.execute("""
+                INSERT INTO known_dialogs (id, title, type, hidden, updated_at)
+                VALUES (?, ?, 'group', 1, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    hidden = 1,
+                    updated_at = excluded.updated_at
+            """, (cid, cid, now))
+        await conn.commit()
+
+async def get_hidden_dialog_ids() -> Set[str]:
+    async with get_connection() as conn:
+        cursor = await conn.execute("SELECT id FROM known_dialogs WHERE COALESCE(hidden, 0) = 1")
+        return {str(row["id"]) for row in await cursor.fetchall()}
+
+async def mark_dialog_migrated(old_id: str, new_id: str, title: Optional[str] = None, username: Optional[str] = None, d_type: str = "group") -> None:
+    """Records a Telegram basic-group -> supergroup migration and ensures the new supergroup dialog exists."""
+    now = time.time()
+    async with get_connection() as conn:
         await conn.execute("""
-            INSERT INTO known_dialogs (id, title, username, type, updated_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO known_dialogs (id, title, username, type, migrated_to, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
-                title = excluded.title,
-                username = COALESCE(excluded.username, known_dialogs.username),
-                type = excluded.type,
+                migrated_to = excluded.migrated_to,
+                title = COALESCE(NULLIF(excluded.title, ''), known_dialogs.title),
                 updated_at = excluded.updated_at
-        """, (str(dialog_id), title, username, d_type, time.time()))
+        """, (str(old_id), title or str(old_id), username, d_type, str(new_id), now))
+        await conn.execute("""
+            INSERT INTO known_dialogs (id, title, username, type, migrated_to, hidden, updated_at)
+            VALUES (?, ?, ?, ?, NULL, 0, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                title = CASE WHEN COALESCE(excluded.title, '') != '' AND excluded.title != excluded.id THEN excluded.title ELSE known_dialogs.title END,
+                username = COALESCE(excluded.username, known_dialogs.username),
+                migrated_to = NULL,
+                updated_at = excluded.updated_at
+        """, (str(new_id), title or str(new_id), username, d_type, now))
         await conn.commit()
 
 async def get_known_dialogs() -> List[Dict[str, Any]]:
-    """Retrieves all known Telegram dialogs, seeded from known_dialogs and existing tasks history."""
+    """Retrieves active Telegram dialogs, seeded from known_dialogs and existing tasks history."""
     async with get_connection() as conn:
         cursor = await conn.execute("""
-            SELECT id, title, username, type FROM known_dialogs ORDER BY updated_at DESC
+            SELECT id, title, username, type, migrated_to, COALESCE(hidden, 0) AS hidden
+            FROM known_dialogs ORDER BY updated_at DESC
         """)
         rows = await cursor.fetchall()
-        dialogs = [dict(r) for r in rows]
+        seen = {str(r["id"]) for r in rows}
+        dialogs = [
+            {
+                "id": r["id"],
+                "title": r["title"],
+                "username": r["username"],
+                "type": r["type"],
+            }
+            for r in rows
+            if not r["migrated_to"] and not r["hidden"]
+        ]
 
         # Backfill from tasks table if any known group has not been saved yet
         cursor2 = await conn.execute("""
             SELECT DISTINCT target_chat, chat_title FROM tasks WHERE target_chat IS NOT NULL
         """)
         task_rows = await cursor2.fetchall()
-        seen = {str(d["id"]) for d in dialogs}
         for tr in task_rows:
             cid = str(tr["target_chat"])
             if cid not in seen:
@@ -423,3 +746,183 @@ async def get_known_dialogs() -> List[Dict[str, Any]]:
                     pass
         await conn.commit()
         return dialogs
+
+async def get_dialog_migrations() -> List[Dict[str, str]]:
+    """Returns basic-group -> supergroup ID mappings so mobile clients deduplicate migrated chats."""
+    async with get_connection() as conn:
+        cursor = await conn.execute(
+            "SELECT id AS old_id, migrated_to AS new_id, title FROM known_dialogs WHERE COALESCE(migrated_to, '') != ''"
+        )
+        return [dict(r) for r in await cursor.fetchall()]
+
+def normalize_sync_ts_ms(value: Any, default_ms: Optional[int] = None) -> int:
+    """Normalizes seconds (Mac float) or milliseconds (Android long) into integer Unix ms."""
+    if value is None or value == "":
+        return int(default_ms if default_ms is not None else time.time() * 1000)
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return int(default_ms if default_ms is not None else time.time() * 1000)
+    if num <= 0:
+        return int(default_ms if default_ms is not None else 0)
+    return int(round(num * 1000)) if num < 1_000_000_000_000 else int(round(num))
+
+
+async def get_completed_signatures_for_sync() -> List[Dict[str, Any]]:
+    """Returns minimal completed file signatures for mobile/cloud duplicate-check sync."""
+    async with get_connection() as conn:
+        cursor = await conn.execute("""
+            SELECT t.file_name, t.file_size, t.original_file_size,
+                   COALESCE(NULLIF(k.migrated_to, ''), t.target_chat) AS target_chat,
+                   t.message_id, t.completed_at
+            FROM tasks t
+            LEFT JOIN known_dialogs k ON k.id = t.target_chat
+            WHERE t.status = 'completed'
+            ORDER BY t.id DESC
+        """)
+        rows = [dict(r) for r in await cursor.fetchall()]
+        seen = {
+            (str(r.get("target_chat") or "").strip(), str(r.get("file_name") or "").strip().lower(), int(r.get("file_size") or 0))
+            for r in rows
+        }
+        cursor_synced = await conn.execute("""
+            SELECT s.file_name, s.file_size, s.original_file_size,
+                   COALESCE(NULLIF(k.migrated_to, ''), s.target_chat) AS target_chat,
+                   s.message_id, s.completed_at
+            FROM synced_files s
+            LEFT JOIN known_dialogs k ON k.id = s.target_chat
+            ORDER BY s.synced_at DESC
+        """)
+        for srow in await cursor_synced.fetchall():
+            item = dict(srow)
+            key = (
+                str(item.get("target_chat") or "").strip(),
+                str(item.get("file_name") or "").strip().lower(),
+                int(item.get("file_size") or 0),
+            )
+            if key not in seen:
+                seen.add(key)
+                rows.append(item)
+        return rows
+
+
+async def get_cloud_sync_snapshot() -> Dict[str, Any]:
+    """Exports secret-free local dialogs, hidden IDs, migrations, and completed signatures."""
+    await get_known_dialogs()  # Backfill any tasks target_chat entries into known_dialogs
+    async with get_connection() as conn:
+        cursor = await conn.execute("""
+            SELECT id, title, username, type, migrated_to, COALESCE(hidden, 0) AS hidden, updated_at
+            FROM known_dialogs
+        """)
+        dialogs = []
+        hidden_dialogs = []
+        migrations = []
+        for r in await cursor.fetchall():
+            cid = str(r["id"])
+            ts_ms = normalize_sync_ts_ms(r["updated_at"])
+            mig_to = str(r["migrated_to"] or "").strip()
+            if mig_to:
+                migrations.append({
+                    "old_id": cid,
+                    "new_id": mig_to,
+                    "title": r["title"] or mig_to,
+                    "updated_at": ts_ms,
+                })
+            elif r["hidden"]:
+                hidden_dialogs.append({"id": cid, "updated_at": ts_ms})
+            else:
+                dialogs.append({
+                    "id": cid,
+                    "title": r["title"] or cid,
+                    "username": r["username"],
+                    "type": r["type"] or "group",
+                    "updated_at": ts_ms,
+                })
+    completed_files = await get_completed_signatures_for_sync()
+    return {
+        "version": 1,
+        "updated_at": int(time.time() * 1000),
+        "dialogs": dialogs,
+        "hidden_dialogs": hidden_dialogs,
+        "migrations": migrations,
+        "completed_files": completed_files,
+    }
+
+
+async def apply_cloud_sync_snapshot(merged: Dict[str, Any]) -> None:
+    """Atomically persists merged cloud sync state into known_dialogs and synced_files."""
+    now_sec = time.time()
+    async with get_connection() as conn:
+        for mig in merged.get("migrations", []):
+            old_id = str(mig.get("old_id") or "").strip()
+            new_id = str(mig.get("new_id") or "").strip()
+            if not old_id or not new_id or old_id == new_id:
+                continue
+            ts_sec = normalize_sync_ts_ms(mig.get("updated_at"), int(now_sec * 1000)) / 1000.0
+            title = (mig.get("title") or new_id).strip() or new_id
+            await conn.execute("""
+                INSERT INTO known_dialogs (id, title, type, migrated_to, hidden, updated_at)
+                VALUES (?, ?, 'group', ?, 0, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    migrated_to = excluded.migrated_to,
+                    title = CASE WHEN COALESCE(excluded.title, '') != '' AND excluded.title != excluded.id THEN excluded.title ELSE known_dialogs.title END,
+                    updated_at = MAX(known_dialogs.updated_at, excluded.updated_at)
+            """, (old_id, title, new_id, ts_sec))
+
+        for dlg in merged.get("dialogs", []):
+            cid = str(dlg.get("id") or "").strip()
+            if not cid:
+                continue
+            title = (dlg.get("title") or cid).strip() or cid
+            username = dlg.get("username")
+            d_type = (dlg.get("type") or "group").strip() or "group"
+            ts_sec = normalize_sync_ts_ms(dlg.get("updated_at"), int(now_sec * 1000)) / 1000.0
+            await conn.execute("""
+                INSERT INTO known_dialogs (id, title, username, type, migrated_to, hidden, updated_at)
+                VALUES (?, ?, ?, ?, NULL, 0, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    title = CASE WHEN excluded.title != excluded.id OR known_dialogs.title = known_dialogs.id THEN excluded.title ELSE known_dialogs.title END,
+                    username = COALESCE(excluded.username, known_dialogs.username),
+                    type = COALESCE(NULLIF(excluded.type, ''), known_dialogs.type),
+                    migrated_to = NULL,
+                    hidden = 0,
+                    updated_at = MAX(known_dialogs.updated_at, excluded.updated_at)
+            """, (cid, title, username, d_type, ts_sec))
+
+        for hd in merged.get("hidden_dialogs", []):
+            cid = str(hd.get("id") or "").strip()
+            if not cid:
+                continue
+            ts_sec = normalize_sync_ts_ms(hd.get("updated_at"), int(now_sec * 1000)) / 1000.0
+            await conn.execute("""
+                INSERT INTO known_dialogs (id, title, type, migrated_to, hidden, updated_at)
+                VALUES (?, ?, 'group', NULL, 1, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    hidden = 1,
+                    migrated_to = NULL,
+                    updated_at = MAX(known_dialogs.updated_at, excluded.updated_at)
+            """, (cid, cid, ts_sec))
+
+        for item in merged.get("completed_files", []):
+            fname = str(item.get("file_name") or "").strip()
+            tchat = str(item.get("target_chat") or "").strip()
+            if not fname or not tchat:
+                continue
+            fsize = int(item.get("file_size") or 0)
+            orig = item.get("original_file_size")
+            orig_val = int(orig) if orig is not None else None
+            msg_id = item.get("message_id")
+            msg_val = int(msg_id) if msg_id is not None else None
+            comp_at = item.get("completed_at")
+            comp_str = str(comp_at) if comp_at is not None else None
+            await conn.execute("""
+                INSERT INTO synced_files (target_chat, file_name, file_size, original_file_size, message_id, completed_at, synced_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(target_chat, file_name, file_size) DO UPDATE SET
+                    original_file_size = COALESCE(excluded.original_file_size, synced_files.original_file_size),
+                    message_id = COALESCE(excluded.message_id, synced_files.message_id),
+                    completed_at = COALESCE(excluded.completed_at, synced_files.completed_at),
+                    synced_at = excluded.synced_at
+            """, (tchat, fname, fsize, orig_val, msg_val, comp_str, now_sec))
+
+        await conn.commit()

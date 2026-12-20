@@ -1,4 +1,5 @@
 import os
+import sys
 import shutil
 import logging
 import subprocess
@@ -12,12 +13,51 @@ from .config import THUMBS_DIR
 logger = logging.getLogger("media_utils")
 THUMBS_DIR.mkdir(parents=True, exist_ok=True)
 
-FFMPEG_PATH = shutil.which("ffmpeg") or (
-    "/opt/homebrew/bin/ffmpeg" if os.path.exists("/opt/homebrew/bin/ffmpeg") else None
-)
-FFPROBE_PATH = shutil.which("ffprobe") or (
-    "/opt/homebrew/bin/ffprobe" if os.path.exists("/opt/homebrew/bin/ffprobe") else None
-)
+
+def _find_media_binary(name: str) -> Optional[str]:
+    """Resolves ffmpeg/ffprobe on macOS, Linux, and Windows (including bundled/WinGet paths)."""
+    found = shutil.which(name) or (shutil.which(f"{name}.exe") if os.name == "nt" else None)
+    if found:
+        return found
+
+    candidates: List[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    exe_dir = Path(sys.executable).resolve().parent if getattr(sys, "executable", None) else None
+    exe_name = f"{name}.exe" if os.name == "nt" else name
+
+    if meipass:
+        candidates.extend([Path(meipass) / exe_name, Path(meipass) / "bin" / exe_name])
+    if exe_dir:
+        candidates.extend([exe_dir / exe_name, exe_dir / "bin" / exe_name])
+
+    if os.name == "nt":
+        local_app = os.getenv("LOCALAPPDATA", "")
+        if local_app:
+            candidates.extend([
+                Path(local_app) / "Microsoft" / "WinGet" / "Links" / exe_name,
+                Path(local_app) / "Programs" / "ffmpeg" / "bin" / exe_name,
+            ])
+        candidates.extend([
+            Path(r"C:\ffmpeg\bin") / exe_name,
+            Path(r"C:\Program Files\ffmpeg\bin") / exe_name,
+        ])
+    else:
+        candidates.extend([
+            Path("/opt/homebrew/bin") / name,
+            Path("/usr/local/bin") / name,
+        ])
+
+    for c in candidates:
+        try:
+            if c.exists() and c.is_file():
+                return str(c)
+        except OSError:
+            continue
+    return None
+
+
+FFMPEG_PATH = _find_media_binary("ffmpeg")
+FFPROBE_PATH = _find_media_binary("ffprobe")
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".m4v", ".3gp", ".wmv", ".ts"}
 AUDIO_EXTENSIONS = {".mp3", ".m4a", ".flac", ".wav", ".ogg", ".opus", ".aac", ".wma"}
@@ -331,3 +371,373 @@ def prepare_telegram_media_attributes(
         attributes.append(img_attr)
 
     return attributes, thumb_path, supports_streaming, mime_type
+
+
+FREE_TELEGRAM_SPLIT_BYTES = 1900 * 1024 * 1024  # ~1.90 GiB (safely below Telegram's 2,000 MiB Free limit)
+
+
+def check_disk_space(path: Path, required_bytes: int) -> Tuple[bool, int]:
+    """Returns (has_enough, free_bytes). Checks free space on the volume containing *path*."""
+    import shutil as _shutil
+    stat = _shutil.disk_usage(str(path))
+    return stat.free >= required_bytes, stat.free
+
+
+class StreamingBinarySplitter:
+    """Incrementally writes incoming byte chunks directly into <= max_part_bytes sequential .partNNN files."""
+
+    def __init__(self, original_name: str, expected_size: int, max_part_bytes: int, output_dir: Path):
+        self.output_dir = Path(output_dir)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.src_name = Path(original_name).name
+        self.expected_size = max(0, int(expected_size))
+        self.max_part_bytes = max(1, int(max_part_bytes))
+        self.num_parts_est = max(1, (self.expected_size + self.max_part_bytes - 1) // self.max_part_bytes) if self.expected_size > 0 else 1
+        self.parts: List[Dict[str, Any]] = []
+        self._idx = 0
+        self._part_name = ""
+        self._part_path: Optional[Path] = None
+        self._part_file = None
+        self._written_in_part = 0
+        self.total_written = 0
+
+    def _open_next_part(self) -> None:
+        self._idx += 1
+        self._part_name = f"{self.src_name}.part{self._idx:03d}"
+        self._part_path = self.output_dir / self._part_name
+        self._part_file = open(self._part_path, "wb")
+        self._written_in_part = 0
+
+    def _close_current_part(self) -> None:
+        if self._part_file is None:
+            return
+        self._part_file.close()
+        self._part_file = None
+        if self._part_path is not None and self._written_in_part > 0:
+            actual_size = self._part_path.stat().st_size
+            self.parts.append({
+                "path": str(self._part_path),
+                "file_name": self._part_name,
+                "file_size": actual_size,
+                "original_file_size": actual_size,
+                "media_type": "document",
+                "force_document": True,
+                "part_index": self._idx,
+                "total_parts": self.num_parts_est,
+                "is_split": True,
+                "is_split_binary": True,
+                "source_name": self.src_name,
+            })
+        elif self._part_path is not None and self._part_path.exists():
+            self._part_path.unlink()
+
+    def write_chunk(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        view = memoryview(chunk)
+        offset = 0
+        total_len = len(view)
+        while offset < total_len:
+            if self._part_file is None:
+                self._open_next_part()
+            remaining_in_part = self.max_part_bytes - self._written_in_part
+            if remaining_in_part <= 0:
+                self._close_current_part()
+                continue
+            take = min(remaining_in_part, total_len - offset)
+            self._part_file.write(view[offset:offset + take])
+            self._written_in_part += take
+            self.total_written += take
+            offset += take
+            if self._written_in_part >= self.max_part_bytes:
+                self._close_current_part()
+
+    def finalize(self) -> List[Dict[str, Any]]:
+        self._close_current_part()
+        total_created = len(self.parts)
+        for p in self.parts:
+            p["total_parts"] = total_created
+        return self.parts
+
+    def abort(self) -> None:
+        if self._part_file is not None:
+            try:
+                self._part_file.close()
+            except OSError:
+                pass
+            self._part_file = None
+        if self.output_dir.exists():
+            shutil.rmtree(self.output_dir, ignore_errors=True)
+
+
+def split_upload_stream_binary(
+    file_obj,
+    original_name: str,
+    file_size: int,
+    max_part_bytes: int,
+    output_dir: Path,
+) -> List[Dict[str, Any]]:
+    """
+    Streams a file-like object directly into binary split parts without writing the full file first.
+    Cleans up partial outputs automatically if an error occurs.
+    """
+    splitter = StreamingBinarySplitter(original_name, file_size, max_part_bytes, output_dir)
+    buf_size = 8 * 1024 * 1024
+    try:
+        while True:
+            chunk = file_obj.read(buf_size)
+            if not chunk:
+                break
+            splitter.write_chunk(chunk)
+        return splitter.finalize()
+    except Exception:
+        splitter.abort()
+        raise
+
+
+def _probe_duration_and_size(file_path: str) -> Tuple[float, int]:
+    """Returns (duration_seconds, byte_size) via ffprobe, or (0.0, os.path.getsize)."""
+    actual_size = os.path.getsize(file_path) if os.path.exists(file_path) else 0
+    if not FFPROBE_PATH or not os.path.exists(file_path):
+        return 0.0, actual_size
+    try:
+        out = subprocess.check_output(
+            [
+                FFPROBE_PATH,
+                "-v", "error",
+                "-show_entries", "format=duration,size",
+                "-of", "json",
+                file_path,
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=20,
+        )
+        fmt = json.loads(out).get("format", {})
+        dur = float(fmt.get("duration") or 0.0)
+        sz = int(fmt.get("size") or actual_size)
+        return dur, (sz if sz > 0 else actual_size)
+    except Exception as e:
+        logger.debug(f"ffprobe duration/size error for {file_path}: {e}")
+        return 0.0, actual_size
+
+
+def split_file_binary(
+    file_path: str,
+    max_part_bytes: int,
+    output_dir: Path,
+    original_name: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Splits any file into lossless sequential binary chunks (.part001, .part002, ...) <= max_part_bytes."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    src_name = Path(original_name or file_path).name
+    total_size = os.path.getsize(file_path)
+    num_parts = max(1, (total_size + max_part_bytes - 1) // max_part_bytes)
+    buf_size = 8 * 1024 * 1024
+    parts: List[Dict[str, Any]] = []
+
+    with open(file_path, "rb") as src:
+        for idx in range(1, num_parts + 1):
+            part_name = f"{src_name}.part{idx:03d}"
+            part_path = output_dir / part_name
+            remaining = max_part_bytes
+            written = 0
+            with open(part_path, "wb") as dst:
+                while remaining > 0:
+                    chunk = src.read(min(buf_size, remaining))
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+                    written += len(chunk)
+                    remaining -= len(chunk)
+            if written == 0:
+                if part_path.exists():
+                    part_path.unlink()
+                break
+            parts.append({
+                "path": str(part_path),
+                "file_name": part_name,
+                "file_size": written,
+                "original_file_size": written,
+                "media_type": "document",
+                "force_document": True,
+                "part_index": idx,
+                "total_parts": num_parts,
+                "is_split": True,
+                "is_split_binary": True,
+                "source_name": src_name,
+            })
+
+    total_created = len(parts)
+    for p in parts:
+        p["total_parts"] = total_created
+    return parts
+
+
+def split_video_by_size(
+    file_path: str,
+    max_part_bytes: int,
+    output_dir: Path,
+    original_name: Optional[str] = None,
+) -> Optional[List[Dict[str, Any]]]:
+    """
+    Splits a video into streamable MP4 segments (each <= max_part_bytes) without re-encoding.
+    Returns None if ffmpeg/ffprobe cannot safely split the container so caller can fall back to binary split.
+    """
+    if not FFMPEG_PATH or not FFPROBE_PATH:
+        return None
+    total_dur, _ = _probe_duration_and_size(file_path)
+    if total_dur <= 1.0:
+        return None
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    src_name = Path(original_name or file_path).name
+    stem = Path(src_name).stem
+    soft_fs = max(64 * 1024, int(max_part_bytes * 0.88))
+    cursor = 0.0
+    temp_parts: List[Path] = []
+    idx = 1
+
+    try:
+        while cursor < total_dur - 0.35 and idx <= 100:
+            tmp_out = output_dir / f"seg_{idx:03d}.mp4"
+            cmd = [
+                FFMPEG_PATH,
+                "-y",
+                "-ss", f"{cursor:.3f}",
+                "-i", file_path,
+                "-c", "copy",
+                "-fs", str(soft_fs),
+                "-avoid_negative_ts", "make_zero",
+                "-movflags", "+faststart",
+                str(tmp_out),
+            ]
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600)
+            if res.returncode != 0 or not tmp_out.exists() or tmp_out.stat().st_size == 0:
+                if tmp_out.exists():
+                    tmp_out.unlink()
+                # Clean small EOF (<0.8s) tail tolerance
+                if idx > 1 and (total_dur - cursor) < 1.0:
+                    break
+                raise RuntimeError(res.stderr.decode(errors="ignore")[-200:])
+
+            part_dur, part_size = _probe_duration_and_size(str(tmp_out))
+
+            # If faststart/trailer pushed size over limit, trim duration explicitly and retry
+            retry = 0
+            cur_dur_cap = part_dur
+            while part_size > max_part_bytes and cur_dur_cap > 0.8 and retry < 4:
+                retry += 1
+                cur_dur_cap *= 0.82
+                trim_cmd = [
+                    FFMPEG_PATH,
+                    "-y",
+                    "-ss", f"{cursor:.3f}",
+                    "-i", file_path,
+                    "-t", f"{cur_dur_cap:.3f}",
+                    "-c", "copy",
+                    "-avoid_negative_ts", "make_zero",
+                    "-movflags", "+faststart",
+                    str(tmp_out),
+                ]
+                t_res = subprocess.run(trim_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600)
+                if t_res.returncode != 0 or not tmp_out.exists() or tmp_out.stat().st_size == 0:
+                    raise RuntimeError("Trimmed video split segment failed")
+                part_dur, part_size = _probe_duration_and_size(str(tmp_out))
+
+            if part_size > max_part_bytes or part_dur < 0.25:
+                raise RuntimeError(f"Segment {idx} size/duration out of bounds ({part_size} bytes, {part_dur}s)")
+
+            temp_parts.append(tmp_out)
+            cursor += part_dur
+            idx += 1
+
+        if not temp_parts:
+            return None
+
+        total_count = len(temp_parts)
+        width = max(2, len(str(total_count)))
+        result_parts: List[Dict[str, Any]] = []
+        for i, t_path in enumerate(temp_parts, start=1):
+            final_name = f"{stem}_part{i:0{width}d}of{total_count:0{width}d}.mp4"
+            final_path = output_dir / final_name
+            t_path.rename(final_path)
+            sz = final_path.stat().st_size
+            result_parts.append({
+                "path": str(final_path),
+                "file_name": final_name,
+                "file_size": sz,
+                "original_file_size": sz,
+                "media_type": "video",
+                "force_document": False,
+                "part_index": i,
+                "total_parts": total_count,
+                "is_split": True,
+                "is_split_binary": False,
+                "source_name": src_name,
+            })
+        return result_parts
+    except Exception as e:
+        logger.warning(f"Video stream-copy split failed for {file_path}, falling back to binary split: {e}")
+        for p in temp_parts:
+            if p.exists():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        seg_leftover = list(output_dir.glob("seg_*.mp4"))
+        for p in seg_leftover:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        return None
+
+
+def prepare_upload_parts(
+    file_path: str,
+    original_name: str,
+    max_part_bytes: int = FREE_TELEGRAM_SPLIT_BYTES,
+    media_type: str = "auto",
+    force_document: bool = False,
+    split_work_dir: Optional[Path] = None,
+    split_mode: str = "auto",
+) -> List[Dict[str, Any]]:
+    """
+    Returns [single_item] if file_size <= max_part_bytes, otherwise splits the file into
+    <= max_part_bytes segments (playable MP4 segments for video in 'auto' mode, or binary .partNNN).
+    """
+    src_size = os.path.getsize(file_path)
+    if max_part_bytes <= 0 or src_size <= max_part_bytes:
+        return [{
+            "path": file_path,
+            "file_name": original_name,
+            "file_size": src_size,
+            "original_file_size": src_size,
+            "media_type": media_type,
+            "force_document": force_document,
+            "part_index": 1,
+            "total_parts": 1,
+            "is_split": False,
+            "is_split_binary": False,
+            "source_name": original_name,
+        }]
+
+    out_dir = split_work_dir or Path(file_path).parent
+    detected = detect_media_type(original_name, media_type)
+    if split_mode != "binary" and not force_document and detected == "video":
+        video_parts = split_video_by_size(
+            file_path=file_path,
+            max_part_bytes=max_part_bytes,
+            output_dir=out_dir,
+            original_name=original_name,
+        )
+        if video_parts:
+            return video_parts
+
+    return split_file_binary(
+        file_path=file_path,
+        max_part_bytes=max_part_bytes,
+        output_dir=out_dir,
+        original_name=original_name,
+    )

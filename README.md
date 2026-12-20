@@ -3,25 +3,28 @@
 A robust, high-performance application built to upload media (photos, streamable videos, audio files, documents, and large archives up to 2GB+) to Telegram chats, groups, and channels with **stateful chunk recovery** and **automatic auto-resume** upon failure or network interruption.
 
 [![Official User Guide](https://img.shields.io/badge/PDF_Guide-Download_User_Guide-red?logo=adobeacrobatreader)](docs/Telegram_Uploader_Complete_User_Guide.pdf)
-[![macOS App](https://img.shields.io/badge/macOS_App-Download_ZIP-000000?logo=apple)](https://github.com/amolvbharambe/telegram-media-uploader/releases/latest)
+[![macOS Standalone Guide](https://img.shields.io/badge/macOS_Guide-Standalone_PDF-blue?logo=apple)](docs/macOS_Standalone_User_Guide.pdf)
+[![macOS Apple Silicon](https://img.shields.io/badge/macOS-Apple_Silicon_ZIP-000000?logo=apple)](https://github.com/amolvbharambe/telegram-media-uploader/releases/latest)
+[![macOS Intel](https://img.shields.io/badge/macOS-Intel_ZIP-333333?logo=apple)](https://github.com/amolvbharambe/telegram-media-uploader/releases/latest)
 [![Android App](https://img.shields.io/badge/Android_App-Download_APK-green?logo=android)](https://github.com/amolvbharambe/telegram-media-uploader/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 ---
 
-## 📖 Complete Setup & User Guide (PDF)
+## 📖 Complete Setup & User Guides (PDF)
 
-A clean, step-by-step setup guide is available directly in this repository for setting up your own Telegram bot and groups without exposing any personal data:
+Clean, step-by-step setup guides are available directly in this repository for setting up your own Telegram bot, groups, and standalone macOS/Android installs without exposing any personal data:
 
-📄 **[Download Complete Setup & User Guide (PDF)](docs/Telegram_Uploader_Complete_User_Guide.pdf)**
+- 📄 **[Download Complete Setup & User Guide (PDF)](docs/Telegram_Uploader_Complete_User_Guide.pdf)**
+- 🍎 **[Download macOS Standalone & Restart Persistence Guide (PDF)](docs/macOS_Standalone_User_Guide.pdf)**
 
-Inside the guide:
+Inside the guides:
 - Setting up your own Bot with `@BotFather`
 - Obtaining Telegram API ID & Hash from `my.telegram.org`
 - Adding your Bot to Groups & Channels correctly
-- Running the Web Dashboard on your Mac/Linux/Windows PC
-- Installing and using the native Android App (`TelegramUploader.apk`)
-- How instant video streaming and lossless faststart remuxing work
+- Installing the **Standalone macOS App** (`Telegram-Uploader-macOS-AppleSilicon.zip` for M1–M4 or `Telegram-Uploader-macOS-Intel.zip` for Intel) — auto-starts on launch and preserves upload queues across restarts
+- Installing and using the native Android App (`telegram-uploader.apk`)
+- How instant video streaming, Free-Telegram `1900 MB` file splitting, and lossless faststart remuxing work
 - Group duplicate prevention and troubleshooting
 
 ---
@@ -52,9 +55,16 @@ Inside the guide:
   - Searchable destination selector populated directly from your Telegram dialogs (Saved Messages, Groups, Channels, Direct chats) with permanent SQLite caching.
   - Real-time WebSocket streaming: animated progress bars, live transfer speed (MB/s), ETA countdown, and chunk completion counters.
   - Per-task controls: **Pause**, **Resume**, **Retry Now**, and **Cancel**.
-- **Native Android & macOS Apps**:
-  - **macOS Desktop App (`Telegram Uploader.app`):** Native Swift/AppKit + WebKit wrapper in `macos/` with Menu Bar status indicator, Dock progress badge, Finder drag-and-drop & file/folder pickers, and bundled self-starting Python backend (`./macos/build_macos_app.sh`).
-  - **Android Mobile App (`telegram-uploader.apk`):** Material 3 Jetpack Compose application with gallery selection, in-group duplicate checks, cache cleanup, and WorkManager background uploads.
+- **Native Android & Standalone macOS Apps**:
+  - **macOS Desktop App (`Telegram Uploader.app`):** Standalone native Swift/AppKit + WebKit app in `macos/` with dedicated **Apple Silicon (`arm64`)** and **Intel (`x86_64`)** builds (`./macos/build_macos_app.sh all`), Menu Bar status indicator, Dock progress badge, App Nap/sleep protection while uploading, `0.0.0.0:8080` Wi-Fi sync, and persistent storage in `~/Library/Application Support/TelegramUploader/data/` across restarts.
+  - **Android Mobile App (`telegram-uploader.apk`):** Material 3 Jetpack Compose application (`v1.9.0`, `versionCode 13`) with gallery selection, Free-Telegram `1900 MB` splitter export, high-res camera photo fallback, in-group duplicate checks, cache cleanup, and WorkManager background uploads.
+- **Cross-Device Sync (Private Telegram Cloud Sync + Local Wi-Fi)**:
+  - **Private Telegram Cloud Sync (No Wi-Fi / Tailscale Needed):** Sync groups, hidden chats, migrations, and completed upload history anywhere via 1 private Telegram channel/group (`telegram_uploader_sync.json.gz` pinned message) — strictly secret-free (never stores bot tokens or sessions).
+  - **Local Wi-Fi / Tailscale Sync:** Automatic Apple Bonjour (`_telegramuploader._tcp`) discovery and direct REST sync (`GET /api/mobile/sync`, `POST /api/dialogs/sync`).
+- **Free-Telegram Large File Splitter (`<= 1900 MB`)**:
+  - Automatically splits oversized videos (playable segments) or archives (`Exact Binary Parts`) directly from zero-copy streaming uploads without requiring Telegram Premium.
+- **Master Pause / Resume Queue Control**:
+  - Pause or resume all uploads across restarts while keeping every completed chunk intact.
 - **Safe Upload Cache Management**:
   - One-click **🧹 Clear Cache** controls in Web Queue, Web Settings (`GET /api/cache/stats` & `POST /api/cache/clear`), macOS Menu Bar, and Android Settings.
   - Reclaims temporary staged uploads and thumbnail previews while strictly protecting active/queued/paused items, duplicate-check DB history, and external source folders.
@@ -135,7 +145,7 @@ Open your browser at **`http://localhost:8080`**.
 You can also set environment variables in your shell or `.env`:
 ```bash
 export TELEGRAM_API_ID="12345678"
-export TELEGRAM_API_HASH="0123456789abcdef0123456789abcdef"
+export TELEGRAM_API_HASH="<your_api_hash_from_my_telegram_org>"
 export TELEGRAM_BOT_TOKEN="1234567890:ABCdefGhIJKlmNoPQRsTUVwxyZ"
 ```
 

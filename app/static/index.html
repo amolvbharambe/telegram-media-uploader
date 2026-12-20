@@ -4,77 +4,88 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Telegram Resumable Media Uploader</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=2.9">
+  <link rel="stylesheet" href="/static/css/style.css?v=4.3">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🚀</text></svg>">
 </head>
 <body>
 
-  <!-- Top Navigation -->
-  <header>
-    <div class="logo-container">
-      <div class="tg-icon">
-        <svg viewBox="0 0 24 24">
-          <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm4.64 6.8c-.15 1.58-.8 5.42-1.13 7.19-.14.75-.42 1-.68 1.03-.58.05-1.02-.38-1.58-.75-.88-.58-1.38-.94-2.23-1.5-.99-.65-.35-1.01.22-1.59.15-.15 2.71-2.48 2.76-2.69a.2.2 0 00-.05-.18c-.06-.05-.14-.03-.21-.02-.09.02-1.49.95-4.22 2.79-.4.27-.76.41-1.08.4-.36-.01-1.04-.2-1.55-.37-.63-.2-1.12-.31-1.08-.66.02-.18.27-.36.75-.55 2.92-1.27 4.86-2.11 5.83-2.52 2.78-1.16 3.35-1.36 3.73-1.36.08 0 .27.02.39.12.1.08.13.19.14.27-.01.06.01.24 0 .38z"/>
-        </svg>
+  <!-- Frozen / Pinnable Top Bar (Options + Live Stats + Tabs) -->
+  <div id="top-sticky-bar" class="top-sticky-bar is-pinned">
+    <header>
+      <div class="logo-container">
+        <div class="tg-icon">
+          <svg viewBox="0 0 24 24">
+            <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm4.64 6.8c-.15 1.58-.8 5.42-1.13 7.19-.14.75-.42 1-.68 1.03-.58.05-1.02-.38-1.58-.75-.88-.58-1.38-.94-2.23-1.5-.99-.65-.35-1.01.22-1.59.15-.15 2.71-2.48 2.76-2.69a.2.2 0 00-.05-.18c-.06-.05-.14-.03-.21-.02-.09.02-1.49.95-4.22 2.79-.4.27-.76.41-1.08.4-.36-.01-1.04-.2-1.55-.37-.63-.2-1.12-.31-1.08-.66.02-.18.27-.36.75-.55 2.92-1.27 4.86-2.11 5.83-2.52 2.78-1.16 3.35-1.36 3.73-1.36.08 0 .27.02.39.12.1.08.13.19.14.27-.01.06.01.24 0 .38z"/>
+          </svg>
+        </div>
+        <div class="header-title">
+          <h1>Telegram Media Uploader</h1>
+          <p>Resumable Chunked Uploads &bull; Auto-Resume &bull; Auto-Split (~1.9 GB Free Telegram)</p>
+        </div>
       </div>
-      <div class="header-title">
-        <h1>Telegram Media Uploader</h1>
-        <p>Resumable Chunked Uploads &bull; Auto-Resume &bull; Up to 2GB+</p>
-      </div>
-    </div>
 
-    <div class="header-stats" style="display: flex; align-items: center; gap: 0.75rem;">
-      <a href="/download/app.apk" class="btn btn-secondary btn-sm" style="display: flex; align-items: center; gap: 0.4rem; text-decoration: none; font-size: 0.78rem; padding: 4px 10px; border-radius: 9999px;" download>
-        <span>📲</span>
-        <span>Download Android App</span>
-      </a>
-      <div id="auth-status-badge" class="status-badge" onclick="switchTab('settings')">
-        <span class="status-dot"></span>
-        <span id="auth-status-text">Checking Connection...</span>
+      <div class="header-stats" style="display: flex; align-items: center; gap: 0.55rem; flex-wrap: wrap; justify-content: flex-end;">
+        <button type="button" id="btn-pin-topbar" class="btn btn-secondary btn-sm pin-toggle-btn is-pinned" onclick="toggleTopBarPin()" title="Pin or unpin top options, stats, and tabs while scrolling" style="border-radius: 9999px; padding: 5px 12px; font-weight: 600;">📌 Pinned</button>
+        <button type="button" id="btn-toggle-active-dock" class="btn btn-secondary btn-sm pin-toggle-btn is-pinned" onclick="toggleActiveDock()" title="Keep currently uploading file(s) always visible across all tabs" style="border-radius: 9999px; padding: 5px 11px; font-weight: 600;">👁 Active On</button>
+        <button type="button" id="header-btn-pause-all" class="btn btn-secondary btn-sm" onclick="pauseAllQueue()" title="Pause all uploads & keep saved chunk progress to shift or finish later" style="border-radius: 9999px; padding: 5px 12px; font-weight: 600;">⏸ Pause All</button>
+        <button type="button" id="header-btn-resume-all" class="btn btn-primary btn-sm" onclick="resumeAllQueue()" title="Resume all paused uploads from their saved chunks" style="border-radius: 9999px; padding: 5px 12px; font-weight: 600;">▶ Resume All</button>
+        <a href="/download/app.apk" class="btn btn-secondary btn-sm" style="display: flex; align-items: center; gap: 0.4rem; text-decoration: none; font-size: 0.78rem; padding: 4px 10px; border-radius: 9999px;" download>
+          <span>📲</span>
+          <span>Android App</span>
+        </a>
+        <div id="auth-status-badge" class="status-badge" onclick="switchTab('settings')">
+          <span class="status-dot"></span>
+          <span id="auth-status-text">Checking Connection...</span>
+        </div>
+      </div>
+    </header>
+
+    <div class="top-dock-inner">
+      <!-- Top Stats -->
+      <div class="stats-grid top-dock-stats">
+        <div class="stat-card">
+          <span class="stat-label">Active Uploads</span>
+          <span id="stat-active" class="stat-value">0</span>
+          <span id="stat-active-sub" class="stat-sub">Queued, uploading or auto-retrying</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Completed Files</span>
+          <span id="stat-completed" class="stat-value">0</span>
+          <span class="stat-sub">Successfully delivered</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Total Transferred</span>
+          <span id="stat-transferred" class="stat-value">0 MB</span>
+          <span class="stat-sub">Data uploaded to Telegram</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Upload Engine</span>
+          <span class="stat-value" style="font-size: 1.05rem; color: var(--tg-blue);">MTProto Resumable</span>
+          <span id="stat-engine-sub" class="stat-sub">3x parallel sockets &bull; v1.7.0 (Build 7)</span>
+        </div>
+      </div>
+
+      <!-- Always-in-Sight Active Upload Dock (stays visible across all tabs & scroll) -->
+      <div id="active-upload-dock" class="active-upload-dock" style="display: none;"></div>
+
+      <!-- Navigation Tabs -->
+      <div class="tabs-nav top-dock-tabs">
+        <button class="tab-btn active" onclick="switchTab('upload')">
+          Upload Media
+        </button>
+        <button class="tab-btn" onclick="switchTab('queue')">
+          Upload Queue & Auto-Resume
+          <span id="queue-badge" class="tab-badge" style="display: none;">0</span>
+        </button>
+        <button class="tab-btn" onclick="switchTab('settings')">
+          Telegram & Settings
+        </button>
       </div>
     </div>
-  </header>
+  </div>
 
   <!-- Main Content -->
   <main class="main-container">
-    
-    <!-- Top Stats -->
-    <div class="stats-grid">
-      <div class="stat-card">
-        <span class="stat-label">Active Uploads</span>
-        <span id="stat-active" class="stat-value">0</span>
-        <span class="stat-sub">Queued, uploading or auto-retrying</span>
-      </div>
-      <div class="stat-card">
-        <span class="stat-label">Completed Files</span>
-        <span id="stat-completed" class="stat-value">0</span>
-        <span class="stat-sub">Successfully delivered</span>
-      </div>
-      <div class="stat-card">
-        <span class="stat-label">Total Transferred</span>
-        <span id="stat-transferred" class="stat-value">0 MB</span>
-        <span class="stat-sub">Data uploaded to Telegram</span>
-      </div>
-      <div class="stat-card">
-        <span class="stat-label">Upload Engine</span>
-        <span class="stat-value" style="font-size: 1.25rem; color: var(--tg-blue);">MTProto Resumable</span>
-        <span class="stat-sub">Stateful chunk recovery</span>
-      </div>
-    </div>
-
-    <!-- Navigation Tabs -->
-    <div class="tabs-nav">
-      <button class="tab-btn active" onclick="switchTab('upload')">
-        Upload Media
-      </button>
-      <button class="tab-btn" onclick="switchTab('queue')">
-        Upload Queue & Auto-Resume
-        <span id="queue-badge" class="tab-badge" style="display: none;">0</span>
-      </button>
-      <button class="tab-btn" onclick="switchTab('settings')">
-        Telegram & Settings
-      </button>
-    </div>
 
     <!-- Tab 1: Upload Media -->
     <div id="tab-upload" class="tab-content active">
@@ -82,7 +93,7 @@
         <!-- Left: Upload Files / Dropzone & Folder Selection -->
         <div class="card">
           <div class="card-title">
-            <span>Select Media or Folder</span>
+            <span>Select Media or Folder <button type="button" class="help-q-btn" onclick="openHelp('select_media')" title="Help">?</button></span>
             <div style="font-size: 0.8rem; font-weight: normal; color: var(--text-muted);">
               Multi-file &amp; Batch Folders Supported
             </div>
@@ -105,6 +116,20 @@
 
             <input type="file" id="file-input" multiple style="display: none;" onchange="handleFilesSelected(this.files); this.value = '';">
             <input type="file" id="folder-input" webkitdirectory directory multiple style="display: none;" onchange="handleFilesSelected(this.files); this.value = '';">
+          </div>
+
+          <!-- Upload Sequence / Sort Order (right inside Select Media / Folder) -->
+          <div style="margin-top: 0.9rem; padding: 0.6rem 0.75rem; background: var(--bg-secondary); border: 1px solid var(--border-color); border-radius: var(--radius-sm); display: flex; align-items: center; justify-content: space-between; gap: 0.65rem; flex-wrap: wrap;">
+            <label for="upload-sort-select" style="font-size: 0.78rem; font-weight: 600; color: var(--text-secondary); white-space: nowrap;">🔢 Upload Sequence: <button type="button" class="help-q-btn" onclick="openHelp('sort_order')" title="Help">?</button></label>
+            <select id="upload-sort-select" class="form-control" onchange="handleUploadSortChanged()" style="flex: 1; min-width: 190px; padding: 0.35rem 0.55rem; font-size: 0.8rem;">
+              <option value="selected">Selection Order (As Added)</option>
+              <option value="date_asc">Date: Oldest → Newest (Chronological)</option>
+              <option value="date_desc">Date: Newest → Oldest</option>
+              <option value="name_asc">Name: A → Z (Natural Order)</option>
+              <option value="name_desc">Name: Z → A</option>
+              <option value="size_asc">Size: Smallest → Largest</option>
+              <option value="size_desc">Size: Largest → Smallest</option>
+            </select>
           </div>
 
           <!-- Selected Files List -->
@@ -163,7 +188,7 @@
             <!-- Local Path Scan Result Box -->
             <div id="local-scan-preview" style="display: none; padding: 0.65rem 0.85rem; background: var(--bg-secondary); border-radius: var(--radius-sm); border: 1px solid var(--border-color); font-size: 0.8rem; margin-top: 0.5rem;">
               <div id="local-scan-summary" style="font-weight: 600; color: var(--tg-blue);"></div>
-              <div id="local-scan-files" style="max-height: 100px; overflow-y: auto; margin-top: 0.35rem; font-size: 0.75rem; color: var(--text-secondary); display: flex; flex-direction: column; gap: 2px;"></div>
+              <div id="local-scan-files" style="max-height: 220px; overflow-y: auto; margin-top: 0.35rem; font-size: 0.75rem; color: var(--text-secondary); display: flex; flex-direction: column; gap: 3px;"></div>
             </div>
           </div>
         </div>
@@ -184,9 +209,13 @@
               <select id="dialog-select" class="form-control" onchange="handleDialogSelected(this.value)" style="min-width: 0; flex: 1;">
                 <option value="">-- Choose from your Telegram dialogs --</option>
               </select>
-              <button type="button" class="btn btn-secondary btn-sm" onclick="fetchDialogs()" title="Refresh dialogs" style="flex-shrink: 0; padding: 0.45rem 0.65rem;">🔄</button>
+              <button type="button" id="btn-refresh-dialogs" class="btn btn-secondary btn-sm" onclick="fetchDialogs(true)" title="Sync & refresh Telegram groups" style="flex-shrink: 0; padding: 0.45rem 0.65rem;">🔄</button>
+              <button type="button" id="btn-remove-dialog" class="btn btn-danger btn-sm" onclick="removeSelectedDialog()" title="Remove selected group from dropdown" style="flex-shrink: 0; padding: 0.45rem 0.65rem;">🗑</button>
             </div>
-            <input type="text" id="target-chat-input" class="form-control" placeholder="Or enter @channel, -100..., or username" oninput="debounceCheckDuplicates()">
+            <div style="display: flex; gap: 0.5rem;">
+              <input type="text" id="target-chat-input" class="form-control" placeholder="Or enter @channel, -100..., or username" oninput="debounceCheckDuplicates()" style="min-width: 0; flex: 1;">
+              <button type="button" id="btn-add-dialog" class="btn btn-secondary btn-sm" onclick="addTargetDialog()" title="Verify & save this group/channel to the dropdown" style="flex-shrink: 0; white-space: nowrap; padding: 0.45rem 0.75rem;">➕ Add</button>
+            </div>
           </div>
 
           <!-- Caption -->
@@ -232,6 +261,22 @@
             </label>
           </div>
 
+          <div class="form-group" style="margin-bottom: 0.75rem;">
+            <label class="form-check" style="display: flex; align-items: flex-start; gap: 0.5rem; cursor: pointer;">
+              <input type="checkbox" id="auto-split-checkbox" checked onchange="renderSelectedFiles()" style="margin-top: 0.15rem; flex-shrink: 0;">
+              <div style="flex: 1; min-width: 0;">
+                <span style="font-size: 0.82rem; font-weight: 500;">✂️ Auto-split files &gt; 1.9 GB (Free Telegram 2 GB limit)</span>
+                <div style="font-size: 0.72rem; color: var(--text-muted); line-height: 1.25; margin-top: 2px;">
+                  Automatically splits oversized files into &le;1.9 GB parts compatible with Free Telegram.
+                </div>
+                <select id="split-mode-select" class="form-control" style="margin-top: 0.4rem; padding: 0.3rem 0.5rem; font-size: 0.76rem;">
+                  <option value="auto">🎬 Playable Video Parts (MP4 copy) / Binary fallback</option>
+                  <option value="binary">📦 Exact Binary Parts (.part001, .part002 — lossless)</option>
+                </select>
+              </div>
+            </label>
+          </div>
+
           <!-- Live Streaming Status Notice -->
           <div id="streaming-badge-notice" style="display: flex; align-items: center; gap: 0.5rem; padding: 0.45rem 0.75rem; background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.25); border-radius: var(--radius-sm); font-size: 0.75rem; color: var(--accent-green); margin-bottom: 1rem;">
             <span>▶️</span>
@@ -249,13 +294,69 @@
     <!-- Tab 2: Upload Queue & Auto-Resume -->
     <div id="tab-queue" class="tab-content">
       <div class="card">
-        <div class="card-title">
-          <span>Active & Pending Uploads</span>
-          <div class="queue-header-actions">
+        <div class="card-title" style="flex-wrap: wrap; gap: 0.6rem;">
+          <span id="queue-title-label">Active & Pending Uploads</span> <button type="button" class="help-q-btn" onclick="openHelp('queue_qos')" title="Help">?</button>
+          <div class="queue-header-actions" style="display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem;">
+            <div style="display: inline-flex; align-items: center; gap: 0.3rem; background: var(--bg-secondary); border: 1px solid var(--border-color); border-radius: var(--radius-sm); padding: 2px 6px;">
+              <span style="font-size: 0.72rem; color: var(--text-secondary); white-space: nowrap;">🚦 QoS:</span>
+              <select id="qos-limit-select" class="form-control" onchange="applyQosPreset(this.value)" style="border: none; background: transparent; padding: 2px 4px; font-size: 0.74rem; min-width: 96px;">
+                <option value="0">Unlimited</option>
+                <option value="1">1 MB/s</option>
+                <option value="2">2 MB/s</option>
+                <option value="5">5 MB/s</option>
+                <option value="10">10 MB/s</option>
+                <option value="20">20 MB/s</option>
+                <option value="custom">Custom...</option>
+              </select>
+              <input type="number" id="qos-custom-mbps" min="0.5" max="500" step="0.5" placeholder="MB/s" onchange="applyCustomQos()" style="display: none; width: 64px; font-size: 0.72rem; padding: 2px 4px; background: var(--bg-card); color: var(--text-primary); border: 1px solid var(--border-color); border-radius: 4px;">
+            </div>
+            <button type="button" id="btn-pause-all" class="btn btn-secondary btn-sm" onclick="pauseAllQueue()" title="Pause all uploads & keep saved chunk progress">⏸ Pause All</button>
+            <button type="button" id="btn-resume-all" class="btn btn-primary btn-sm" onclick="resumeAllQueue()" title="Resume all paused uploads">▶ Resume All</button>
+            <button type="button" class="btn btn-danger btn-sm" onclick="cancelAllQueued()" title="Cancel waiting queued/retrying items (originals untouched)">✕ Cancel Queued</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="openReportsModal()" title="View & download per-session upload reports">📄 Reports</button>
             <button class="btn btn-secondary btn-sm" onclick="fetchTasks()">Refresh</button>
             <button class="btn btn-secondary btn-sm" onclick="clearCompleted()">Clear Finished</button>
-            <button class="btn btn-secondary btn-sm" id="btn-queue-clear-cache" onclick="clearUploadCache()" title="Delete temporary staged uploads and thumbnails to reclaim disk space">🧹 Clear Cache</button>
+            <button class="btn btn-secondary btn-sm" id="btn-queue-clear-cache" onclick="clearUploadCache()" title="Delete temporary staged uploads and thumbnails">🧹 Clear Cache</button>
           </div>
+        </div>
+
+        <!-- Search, Status, Group, Date Filters & View Toggle -->
+        <div class="queue-filter-bar">
+          <div style="display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center;">
+            <input type="search" id="queue-search-input" class="form-control" placeholder="🔍 Search filename, group, caption, or #msg ID..." oninput="handleQueueFilterChange()" style="flex: 1; min-width: 220px; padding: 0.42rem 0.7rem; font-size: 0.82rem;">
+            <select id="queue-group-filter" class="form-control" onchange="handleQueueFilterChange()" style="width: auto; min-width: 170px; padding: 0.42rem 0.55rem; font-size: 0.8rem;">
+              <option value="">All Groups / Chats</option>
+            </select>
+            <input type="date" id="queue-date-picker" class="form-control" onchange="handleQueueDatePickerChange()" style="width: auto; padding: 0.36rem 0.5rem; font-size: 0.78rem;">
+            <button type="button" id="btn-queue-view-toggle" class="btn btn-secondary btn-sm" onclick="toggleQueueViewMode()" title="Switch between Cards and Compact Table">🗂 Compact Table</button>
+          </div>
+          <div style="display: flex; flex-wrap: wrap; gap: 0.45rem; align-items: center; justify-content: space-between; margin-top: 0.5rem;">
+            <div id="queue-date-chips" style="display: flex; flex-wrap: wrap; gap: 0.35rem; align-items: center;">
+              <button type="button" class="filter-chip is-active" data-date-filter="all" onclick="setQueueDateFilter('all')">All Dates</button>
+              <button type="button" class="filter-chip" data-date-filter="today" onclick="setQueueDateFilter('today')">Today</button>
+              <button type="button" class="filter-chip" data-date-filter="yesterday" onclick="setQueueDateFilter('yesterday')">Yesterday</button>
+              <button type="button" class="filter-chip" data-date-filter="7d" onclick="setQueueDateFilter('7d')">Last 7 Days</button>
+              <label style="display: inline-flex; align-items: center; gap: 0.3rem; font-size: 0.74rem; color: var(--text-secondary); margin-left: 0.35rem; cursor: pointer;">
+                <input type="checkbox" id="queue-always-active" checked onchange="handleQueueFilterChange()">
+                Always show active
+              </label>
+            </div>
+            <div id="queue-status-chips" style="display: flex; flex-wrap: wrap; gap: 0.35rem;">
+              <button type="button" class="filter-chip is-active" data-status-filter="all" onclick="setQueueStatusFilter('all')">All</button>
+              <button type="button" class="filter-chip" data-status-filter="active" onclick="setQueueStatusFilter('active')">Active</button>
+              <button type="button" class="filter-chip" data-status-filter="paused" onclick="setQueueStatusFilter('paused')">Paused</button>
+              <button type="button" class="filter-chip" data-status-filter="failed" onclick="setQueueStatusFilter('failed')">Failed</button>
+              <button type="button" class="filter-chip" data-status-filter="completed" onclick="setQueueStatusFilter('completed')">Done</button>
+              <button type="button" class="filter-chip" data-status-filter="cancelled" onclick="setQueueStatusFilter('cancelled')">Cancelled</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="queue-paused-banner" style="display: none; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; margin-bottom: 1rem; padding: 0.75rem 1rem; border-radius: var(--radius-sm); background: rgba(139, 92, 246, 0.14); border: 1px solid rgba(139, 92, 246, 0.35);">
+          <div style="font-size: 0.84rem; color: var(--text-primary);">
+            <strong>⏸ Uploads Paused</strong> — <span id="queue-paused-text">All uploaded parts are saved safely. You can close or shift anytime and resume later.</span>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" onclick="resumeAllQueue()">▶ Resume All</button>
         </div>
 
         <div id="task-list" class="task-list">
@@ -367,8 +468,34 @@
 
           <div class="form-group">
             <label class="form-label">Max Concurrent Chunks</label>
-            <input type="number" id="setting-concurrent" class="form-control" min="1" max="5" value="3">
-            <small style="color: var(--text-muted); font-size: 0.75rem;">Parallel chunk uploads for faster speeds.</small>
+            <input type="number" id="setting-concurrent" class="form-control" min="1" max="12" value="4">
+            <small style="color: var(--text-muted); font-size: 0.75rem;">Parallel chunk uploads per file (4–6 recommended; 8–12 on fast fiber).</small>
+          </div>
+
+          <div class="form-group">
+            <label class="form-label">Parallel MTProto Sockets per File (1–4)</label>
+            <input type="number" id="setting-parallel-sockets" class="form-control" min="1" max="4" value="3">
+            <small style="color: var(--text-muted); font-size: 0.75rem;">Opens 2–4 separate TCP connections per file so high-latency routes (~280 ms without a VPN) upload much faster. Safely falls back to 1 socket if an extra connection drops.</small>
+          </div>
+
+          <div class="form-group">
+            <label class="form-label">Simultaneous File Uploads (1–4)</label>
+            <input type="number" id="setting-simultaneous-files" class="form-control" min="1" max="4" value="1">
+            <small style="color: var(--text-muted); font-size: 0.75rem;">1 = safest for strict order. Raise to 2–4 on fast bandwidth; with Strict Order ON, chunks pre-upload in parallel and messages deliver in exact sequence.</small>
+          </div>
+
+          <div class="form-group">
+            <label class="form-check">
+              <input type="checkbox" id="setting-include-filename" checked>
+              <span>Include filename in Telegram caption for every upload (shows names on inline videos &amp; photos)</span>
+            </label>
+          </div>
+
+          <div class="form-group">
+            <label class="form-check">
+              <input type="checkbox" id="setting-strict-order" checked>
+              <span>Strict Telegram delivery order (hold later messages if an earlier file retries, unless Skip Hold is clicked)</span>
+            </label>
           </div>
 
           <div class="form-group">
@@ -383,15 +510,53 @@
           </div>
 
           <div class="form-group">
+            <label class="form-label">Auto-Split Threshold (MB) for Free Telegram</label>
+            <input type="number" id="setting-split-size-mb" class="form-control" min="50" max="3900" value="1900">
+            <small style="color: var(--text-muted); font-size: 0.75rem;">Default: 1900 MB (~1.9 GB) stays safely under Free Telegram's 2 GB file limit.</small>
+          </div>
+
+          <div class="form-group">
+            <label class="form-check">
+              <input type="checkbox" id="setting-auto-split" checked>
+              <span>Auto-split files larger than threshold into compatible parts</span>
+            </label>
+          </div>
+
+          <div class="form-group">
+            <label class="form-check">
+              <input type="checkbox" id="setting-auto-clear-cache" checked>
+              <span>Auto-clear temporary video &amp; thumbnail cache when each upload finishes (original disk files untouched)</span>
+            </label>
+          </div>
+
+          <div class="form-group">
             <label class="form-check">
               <input type="checkbox" id="setting-auto-delete">
-              <span>Auto-delete uploaded browser temp files upon delivery</span>
+              <span>Also auto-delete browser staged files on finish</span>
             </label>
           </div>
 
           <button class="btn btn-secondary btn-block" onclick="saveSettings()">
             Save Engine Settings
           </button>
+
+          <!-- Private Telegram Cloud Sync (Zero-WiFi / Zero-Tailscale) -->
+          <div style="margin-top: 1.5rem; padding-top: 1.25rem; border-top: 1px solid var(--border-color);">
+            <div style="margin-bottom: 0.5rem;">
+              <strong style="font-size: 0.92rem; color: var(--text-primary);">☁️ Private Telegram Cloud Sync (No Wi-Fi Needed)</strong>
+            </div>
+            <small style="display: block; color: var(--text-muted); font-size: 0.74rem; margin-bottom: 0.65rem;">
+              Sync groups and completed upload history between Mac &amp; Android anywhere via 1 private Telegram channel/group where your bot is Admin (Post, Edit &amp; Pin permissions).
+            </small>
+            <div class="form-group" style="margin-bottom: 0.65rem;">
+              <label class="form-label">Private Sync Channel / Group ID</label>
+              <input type="text" id="setting-sync-channel-id" class="form-control" placeholder="e.g. -1001234567890 or @private_sync">
+            </div>
+            <button type="button" id="btn-cloud-sync" class="btn btn-primary btn-block" onclick="syncWithCloud()">
+              ☁️ Save &amp; Sync via Telegram Cloud
+            </button>
+            <div id="cloud-sync-status" style="font-size: 0.75rem; color: var(--text-secondary); margin-top: 0.5rem;"></div>
+          </div>
 
           <!-- Storage & Upload Cache Management -->
           <div style="margin-top: 1.5rem; padding-top: 1.25rem; border-top: 1px solid var(--border-color);">
@@ -426,6 +591,76 @@
           </div>
         </div>
 
+        <!-- Appearance, Reminders, Help & About Card -->
+        <div class="card" style="grid-column: 1 / -1;">
+          <div class="card-title">
+            <span>🎨 Appearance, Reminders, Tips &amp; About <button type="button" class="help-q-btn" onclick="openHelp('about_rules')" title="Help">?</button></span>
+          </div>
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem;">
+            <div>
+              <label class="form-label">Theme <button type="button" class="help-q-btn" onclick="openHelp('themes')" title="Help">?</button></label>
+              <select id="setting-theme-mode" class="form-control" onchange="applyThemeMode(this.value)">
+                <option value="dark">🌙 Dark (Default Navy)</option>
+                <option value="amoled">⬛ AMOLED True Black (#000000)</option>
+                <option value="light">☀️ Light</option>
+                <option value="system">🖥 Follow System</option>
+              </select>
+              <div style="margin-top: 0.75rem;">
+                <label class="form-check">
+                  <input type="checkbox" id="setting-active-dock-toggle" checked onchange="setActiveDockVisible(this.checked)">
+                  <span>Keep current uploading file(s) always in sight</span>
+                </label>
+              </div>
+              <div style="margin-top: 0.9rem; padding-top: 0.75rem; border-top: 1px dashed var(--border-color);">
+                <label class="form-label">Daily Status Reminder <button type="button" class="help-q-btn" onclick="openHelp('reminders')" title="Help">?</button></label>
+                <label class="form-check" style="margin-bottom: 0.4rem;">
+                  <input type="checkbox" id="setting-reminder-enabled" onchange="saveReminderPrefs()">
+                  <span>Notify me daily with upload summary</span>
+                </label>
+                <input type="time" id="setting-reminder-time" class="form-control" value="21:00" onchange="saveReminderPrefs()" style="max-width: 150px;">
+                <small style="display: block; color: var(--text-muted); font-size: 0.72rem; margin-top: 0.25rem;">Works while the app/dashboard is open; falls back to an in-app banner if desktop notification permission is off.</small>
+              </div>
+            </div>
+
+            <div>
+              <strong style="font-size: 0.88rem; color: var(--text-primary);">ℹ️ About Telegram Media Uploader</strong>
+              <div id="about-version-line" style="font-size: 0.8rem; color: var(--tg-blue); font-weight: 600; margin-top: 0.25rem;">Version v1.7.0 (Build 7)</div>
+              <div id="about-creator-line" style="font-size: 0.78rem; color: var(--text-secondary); margin-top: 0.15rem;">Developed by Amol Vasant Bharambe (@amolvbharambe)</div>
+              <div style="margin-top: 0.65rem;">
+                <strong style="font-size: 0.82rem; color: var(--text-primary);">✨ Recent Changes (v1.7.0 Build 7)</strong>
+                <ul class="about-list">
+                  <li>Always-in-sight Active Upload Dock across all tabs &amp; scroll.</li>
+                  <li>Filename in Telegram caption toggle, 1–4 simultaneous uploads &amp; live QoS speed limit.</li>
+                  <li>Strict Telegram delivery order + Skip Hold, Bulk Cancel Queued &amp; sticky destination chat.</li>
+                  <li>Per-session reports (.txt/.csv/.json), Date filters, Search, Group filter &amp; Compact Table view.</li>
+                  <li>AMOLED #000000 / Light / Dark / System themes, daily reminder &amp; ? Help.</li>
+                </ul>
+              </div>
+            </div>
+
+            <div>
+              <strong style="font-size: 0.82rem; color: var(--text-primary);">💡 Tips &amp; Tricks</strong>
+              <ul class="about-list">
+                <li><strong>Slow ISP (~280 ms)?</strong> Keep <em>Parallel MTProto Sockets</em> at <strong>3–4</strong> in Settings.</li>
+                <li><strong>Keep order vs speed:</strong> Enable <em>Strict Order</em>; if one file retries too long, tap <strong>⏭ Skip Hold</strong>.</li>
+                <li><strong>Need bandwidth back?</strong> Lower <em>🚦 QoS</em> in Queue right mid-upload — no restart needed.</li>
+                <li><strong>Big files (&gt; 2 GB):</strong> Free Telegram accepts up to ~1.9 GB per file; Auto-Split handles it automatically.</li>
+                <li><strong>0-Token rebuilds:</strong> Run <code>./build_all.sh --tests</code> in Mac Terminal.</li>
+              </ul>
+              <details style="margin-top: 0.65rem; font-size: 0.76rem; color: var(--text-secondary);">
+                <summary style="cursor: pointer; font-weight: 600; color: var(--text-primary);">📜 Version History</summary>
+                <ul class="about-list" style="margin-top: 0.3rem;">
+                  <li><strong>v1.7.0 (Build 7):</strong> Active dock, themes, reminders, ? help, About, QoS, reports, simultaneous uploads, strict order, search/date filters, filename captions.</li>
+                  <li><strong>v1.6.0 (Build 6):</strong> Sort Order picker, .zip/.dmg/.pkg builds, 0-token <code>build_all.sh</code>.</li>
+                  <li><strong>v1.5.0 (Build 5):</strong> Full Queue history (no LIMIT 100), pinned active card, 2–4 parallel MTProto sockets.</li>
+                  <li><strong>v1.4.0 (Build 4):</strong> Private Telegram Cloud Sync, auto-clear temp cache, pinnable top bar.</li>
+                  <li><strong>v1.3.0 (Build 3):</strong> Resumable MTProto engine, faststart remux, 1.9 GB splitter, duplicate scanner.</li>
+                </ul>
+              </details>
+            </div>
+          </div>
+        </div>
+
       </div>
     </div>
 
@@ -450,9 +685,36 @@
     </div>
   </div>
 
+  <!-- Session Reports Modal -->
+  <div id="reports-modal" class="modal" style="display: none;">
+    <div class="modal-backdrop" onclick="closeReportsModal()"></div>
+    <div class="modal-content" style="max-width: 720px; width: 92%; max-height: 85vh; overflow-y: auto;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.9rem; border-bottom: 1px solid var(--border-color); padding-bottom: 0.7rem; gap: 0.5rem;">
+        <h3 style="font-size: 1.05rem; margin: 0;">📄 Upload Session Reports</h3>
+        <div style="display: flex; gap: 0.45rem; align-items: center;">
+          <button type="button" class="btn btn-primary btn-sm" onclick="exportLatestReport()">➕ Generate Latest Report</button>
+          <button type="button" onclick="closeReportsModal()" style="background: none; border: none; font-size: 1.25rem; color: var(--text-muted); cursor: pointer;">✕</button>
+        </div>
+      </div>
+      <div id="reports-modal-body" style="font-size: 0.82rem; color: var(--text-secondary);">Loading reports...</div>
+    </div>
+  </div>
+
+  <!-- Plain-English Help Modal -->
+  <div id="help-modal" class="modal" style="display: none;">
+    <div class="modal-backdrop" onclick="closeHelp()"></div>
+    <div class="modal-content" style="max-width: 520px; width: 92%;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem; border-bottom: 1px solid var(--border-color); padding-bottom: 0.55rem;">
+        <h3 id="help-modal-title" style="font-size: 1rem; margin: 0;">❓ Help</h3>
+        <button type="button" onclick="closeHelp()" style="background: none; border: none; font-size: 1.25rem; color: var(--text-muted); cursor: pointer;">✕</button>
+      </div>
+      <div id="help-modal-body" style="font-size: 0.84rem; color: var(--text-secondary); line-height: 1.55;"></div>
+    </div>
+  </div>
+
   <!-- Toast Notification Container -->
   <div id="toast-container"></div>
 
-  <script src="/static/js/app.js?v=3.1"></script>
+  <script src="/static/js/app.js?v=4.3"></script>
 </body>
 </html>

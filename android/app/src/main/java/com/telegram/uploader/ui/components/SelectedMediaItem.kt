@@ -26,12 +26,14 @@ data class SelectedMedia(
     val mimeType: String,
     val mediaType: String,
     val isDuplicate: Boolean = false,
-    val duplicateReason: String = ""
+    val duplicateReason: String = "",
+    val lastModified: Long = 0L
 )
 
 @Composable
 fun SelectedMediaRow(
     item: SelectedMedia,
+    sequenceNumber: Int = 0,
     onRemove: () -> Unit
 ) {
     val bgColor = if (item.isDuplicate) AccentRed.copy(alpha = 0.12f) else TelegramCardBg
@@ -58,6 +60,18 @@ fun SelectedMediaRow(
                 "audio" -> "🎵"
                 else -> "📄"
             }
+            if (sequenceNumber > 0) {
+                Text(
+                    text = "#$sequenceNumber",
+                    color = TelegramLightBlue,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(TelegramBlue.copy(alpha = 0.18f))
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                )
+            }
             Text(text = icon, fontSize = 16.sp)
 
             Column(modifier = Modifier.weight(1f)) {
@@ -74,8 +88,12 @@ fun SelectedMediaRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
+                    val dateTag = if (item.lastModified > 0L) {
+                        val fmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+                        " • ${fmt.format(java.util.Date(item.lastModified))}"
+                    } else ""
                     Text(
-                        text = "(${formatBytes(item.size)})",
+                        text = "(${formatBytes(item.size)}$dateTag)",
                         color = TextSecondary,
                         fontSize = 11.sp
                     )

@@ -26,6 +26,17 @@ macos/dist/
 macos/AppIcon.iconset/
 *.zip
 *.dmg
+*.pkg
+
+# Windows App Build & Release Artifacts
+windows/build/
+windows/dist/
+windows/dist_release/
+windows/build_venv/
+windows/AppIcon.ico
+windows/bin/
+*.exe
+*.spec
 
 # Operating System & IDE
 .DS_Store

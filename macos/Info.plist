@@ -19,15 +19,21 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.3.0</string>
+    <string>1.7.0</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>7</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Telegram Uploader shares your local queue &amp; groups over Wi-Fi so the Android app on your phone can sync automatically.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_telegramuploader._tcp</string>
+    </array>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>
