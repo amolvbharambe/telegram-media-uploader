@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Telegram Resumable Media Uploader</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=4.3">
+  <link rel="stylesheet" href="/static/css/style.css?v=4.4">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🚀</text></svg>">
 </head>
 <body>
@@ -61,7 +61,7 @@
         <div class="stat-card">
           <span class="stat-label">Upload Engine</span>
           <span class="stat-value" style="font-size: 1.05rem; color: var(--tg-blue);">MTProto Resumable</span>
-          <span id="stat-engine-sub" class="stat-sub">3x parallel sockets &bull; v1.7.0 (Build 7)</span>
+          <span id="stat-engine-sub" class="stat-sub">3x parallel sockets &bull; v1.7.1 (Build 8)</span>
         </div>
       </div>
 
@@ -624,16 +624,16 @@
 
             <div>
               <strong style="font-size: 0.88rem; color: var(--text-primary);">ℹ️ About Telegram Media Uploader</strong>
-              <div id="about-version-line" style="font-size: 0.8rem; color: var(--tg-blue); font-weight: 600; margin-top: 0.25rem;">Version v1.7.0 (Build 7)</div>
+              <div id="about-version-line" style="font-size: 0.8rem; color: var(--tg-blue); font-weight: 600; margin-top: 0.25rem;">Version v1.7.1 (Build 8)</div>
               <div id="about-creator-line" style="font-size: 0.78rem; color: var(--text-secondary); margin-top: 0.15rem;">Developed by Amol Vasant Bharambe (@amolvbharambe)</div>
               <div style="margin-top: 0.65rem;">
-                <strong style="font-size: 0.82rem; color: var(--text-primary);">✨ Recent Changes (v1.7.0 Build 7)</strong>
+                <strong style="font-size: 0.82rem; color: var(--text-primary);">✨ Recent Changes (v1.7.1 Build 8)</strong>
                 <ul class="about-list">
-                  <li>Always-in-sight Active Upload Dock across all tabs &amp; scroll.</li>
-                  <li>Filename in Telegram caption toggle, 1–4 simultaneous uploads &amp; live QoS speed limit.</li>
-                  <li>Strict Telegram delivery order + Skip Hold, Bulk Cancel Queued &amp; sticky destination chat.</li>
+                  <li>Shared global Telegram FloodWait cooldown + adaptive concurrent RPC cap (prevents burst retries &amp; socket drops).</li>
+                  <li>Short FloodWaits (&le; 60 s) pause and retry inline on the live socket without flashing &ldquo;Upload interrupted&rdquo; or burning retries.</li>
+                  <li>Always-in-sight Active Upload Dock, themes, daily reminder, ? help &amp; About.</li>
+                  <li>Filename in Telegram caption, 1–4 simultaneous uploads (auto-scaled safely), live QoS speed limit &amp; strict order + Skip Hold.</li>
                   <li>Per-session reports (.txt/.csv/.json), Date filters, Search, Group filter &amp; Compact Table view.</li>
-                  <li>AMOLED #000000 / Light / Dark / System themes, daily reminder &amp; ? Help.</li>
                 </ul>
               </div>
             </div>
@@ -650,6 +650,7 @@
               <details style="margin-top: 0.65rem; font-size: 0.76rem; color: var(--text-secondary);">
                 <summary style="cursor: pointer; font-weight: 600; color: var(--text-primary);">📜 Version History</summary>
                 <ul class="about-list" style="margin-top: 0.3rem;">
+                  <li><strong>v1.7.1 (Build 8):</strong> Global FloodWait cooldown, adaptive RPC pacing, inline retry without dropping parallel sockets or burning retry_count.</li>
                   <li><strong>v1.7.0 (Build 7):</strong> Active dock, themes, reminders, ? help, About, QoS, reports, simultaneous uploads, strict order, search/date filters, filename captions.</li>
                   <li><strong>v1.6.0 (Build 6):</strong> Sort Order picker, .zip/.dmg/.pkg builds, 0-token <code>build_all.sh</code>.</li>
                   <li><strong>v1.5.0 (Build 5):</strong> Full Queue history (no LIMIT 100), pinned active card, 2–4 parallel MTProto sockets.</li>
@@ -715,6 +716,6 @@
   <!-- Toast Notification Container -->
   <div id="toast-container"></div>
 
-  <script src="/static/js/app.js?v=4.3"></script>
+  <script src="/static/js/app.js?v=4.4"></script>
 </body>
 </html>

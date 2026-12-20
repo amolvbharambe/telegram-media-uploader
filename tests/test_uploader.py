@@ -369,5 +369,42 @@ class TestResumableUploader(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.sent_files[0][2]["caption"], "clip_001.mp4")
         self.assertEqual(client.sent_files[1][2]["caption"], "Trip day 1\n📎 clip_002.mp4")
 
+    async def test_inline_flood_wait_recovers_without_aborting_or_killing_sockets(self):
+        from telethon import errors as tg_errors
+        from app.rate_limiter import rate_limiter
+
+        class FloodOnceClient(MockTelegramClient):
+            def __init__(self):
+                super().__init__()
+                self.flooded = False
+
+            async def __call__(self, request):
+                if request.file_part == 1 and not self.flooded:
+                    self.flooded = True
+                    err = tg_errors.FloodWaitError(request=None, capture=1)
+                    raise err
+                return await super().__call__(request)
+
+        chunk_size = 512 * 1024
+        total_parts = (self.test_size + chunk_size - 1) // chunk_size
+        task_id = await db.create_task(
+            file_path=str(self.test_file),
+            file_name="flood_recovery.bin",
+            file_size=self.test_size,
+            file_id=818181,
+            target_chat="@floodtest",
+            chunk_size=chunk_size,
+            total_parts=total_parts,
+        )
+        prev_target = rate_limiter.get_target_rpcs()
+        client = FloodOnceClient()
+        uploader = ResumableUploader(client=client, task_id=task_id, max_concurrent=2, parallel_sockets=1)
+        msg_id = await uploader.upload()
+        self.assertEqual(msg_id, 777)
+        self.assertTrue(client.flooded)
+        self.assertEqual(await db.get_completed_parts(task_id), {0, 1, 2})
+        # Adaptive pacer must have stepped down target RPCs after FloodWait
+        self.assertLessEqual(rate_limiter.get_target_rpcs(), prev_target)
+
 if __name__ == "__main__":
     unittest.main()

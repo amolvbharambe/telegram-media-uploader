@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 7, 0, 7),
-    prodvers=(1, 7, 0, 7),
+    filevers=(1, 7, 1, 8),
+    prodvers=(1, 7, 1, 8),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -16,12 +16,12 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', 'amolvbharambe'),
           StringStruct('FileDescription', 'Telegram Media Uploader (Standalone Desktop App)'),
-          StringStruct('FileVersion', '1.7.0.7'),
+          StringStruct('FileVersion', '1.7.1.8'),
           StringStruct('InternalName', 'TelegramUploader'),
           StringStruct('LegalCopyright', 'Personal open-source project'),
           StringStruct('OriginalFilename', 'TelegramUploader.exe'),
           StringStruct('ProductName', 'Telegram Media Uploader'),
-          StringStruct('ProductVersion', '1.7.0 (Build 7)')
+          StringStruct('ProductVersion', '1.7.1 (Build 8)')
         ]
       )
     ]),

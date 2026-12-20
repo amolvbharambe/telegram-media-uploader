@@ -992,7 +992,7 @@ async function checkStatus() {
       const sockLabel = sockCount > 1 ? `${sockCount}x sockets` : "1x socket";
       const fileLabel = fileCount > 1 ? ` • ${fileCount} files` : "";
       const qosLabel = qosMbps > 0 ? ` • QoS ${qosMbps} MB/s` : "";
-      const verLabel = data.app_version ? `v${data.app_version}${data.app_build ? ` (Build ${data.app_build})` : ""}` : "v1.7.0 (Build 7)";
+      const verLabel = data.app_version ? `v${data.app_version}${data.app_build ? ` (Build ${data.app_build})` : ""}` : "v1.7.1 (Build 8)";
       engineSubEl.innerText = `${sockLabel}${fileLabel}${qosLabel} • ${verLabel}`;
     }
     const aboutVer = document.getElementById("about-version-line");

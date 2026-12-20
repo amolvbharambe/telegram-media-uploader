@@ -236,16 +236,43 @@ class ResumableUploader:
             send_kwargs["thumb"] = thumb_path
 
         # Deliver message; repair single missing DC parts inline, follow migrated peers, or reset file_id if expired
+        def _should_abort_send() -> bool:
+            return (
+                bool(self.shutdown_event and self.shutdown_event.is_set())
+                or self.cancel_event.is_set()
+                or bool(self.pause_event and self.pause_event.is_set())
+            )
+
         repaired_parts = set()
         retried_migration = False
+        send_flood_attempts = 0
         while True:
             try:
+                try:
+                    await rate_limiter.wait_for_flood_wait(should_abort=_should_abort_send)
+                except asyncio.CancelledError:
+                    self._raise_for_control_state(f"finalizing message delivery for {file_name}")
                 sent_message = await self._await_network(
                     self.client.send_file(**send_kwargs),
                     timeout=self.SEND_FILE_TIMEOUT,
                     context=f"finalizing message delivery for {file_name}"
                 )
                 break
+            except errors.FloodWaitError as e:
+                if e.seconds <= 60 and send_flood_attempts < 4:
+                    send_flood_attempts += 1
+                    wait_s = max(1.0, float(e.seconds) + 1.0)
+                    rate_limiter.trigger_flood_wait(wait_s)
+                    logger.info(
+                        f"Task {self.task_id}: Pacing {wait_s:.0f}s for Telegram FloodWait during final send "
+                        f"(attempt {send_flood_attempts}/4)."
+                    )
+                    try:
+                        await rate_limiter.wait_for_flood_wait(should_abort=_should_abort_send)
+                    except asyncio.CancelledError:
+                        self._raise_for_control_state(f"finalizing message delivery for {file_name}")
+                    continue
+                raise FloodWaitException(e.seconds) from e
             except errors.PeerIdInvalidError as e:
                 if not retried_migration:
                     retried_migration = True
@@ -490,6 +517,8 @@ class ResumableUploader:
                 await db.record_parts_batch(self.task_id, batch, snap_parts, snap_bytes)
 
         async def _send_part_req(req, assigned_slot: int):
+            if failed_event.is_set():
+                raise asyncio.CancelledError()
             sender = senders[assigned_slot] if assigned_slot not in dead_senders else None
             if sender is None:
                 return await self._await_network(
@@ -504,7 +533,8 @@ class ResumableUploader:
                     context=f"uploading part {req.file_part} (socket #{assigned_slot + 1})"
                 )
             except (ConnectionError, OSError, asyncio.TimeoutError, TimeoutError, errors.AuthKeyError) as sock_err:
-                if self.shutdown_event and self.shutdown_event.is_set():
+                # Never treat sibling-worker cancellation (FloodWait / pause / cancel) as a dropped socket!
+                if failed_event.is_set() or (self.shutdown_event and self.shutdown_event.is_set()):
                     raise asyncio.CancelledError()
                 if self.cancel_event.is_set():
                     raise UploadCancelledException("Upload cancelled by user.")
@@ -524,6 +554,14 @@ class ResumableUploader:
                     timeout=self.PART_UPLOAD_TIMEOUT,
                     context=f"uploading part {req.file_part} (primary fallback)"
                 )
+
+        def _should_abort_wait() -> bool:
+            return (
+                failed_event.is_set()
+                or bool(self.shutdown_event and self.shutdown_event.is_set())
+                or self.cancel_event.is_set()
+                or bool(self.pause_event and self.pause_event.is_set())
+            )
 
         async def upload_one(part_index: int, assigned_slot: int):
             if failed_event.is_set():
@@ -550,39 +588,78 @@ class ResumableUploader:
                     f"Expected {part_len} bytes for part {part_index}, read {len(part_bytes)}"
                 )
 
-            try:
-                if is_big:
-                    req = functions.upload.SaveBigFilePartRequest(
-                        file_id=file_id,
-                        file_part=part_index,
-                        file_total_parts=total_parts,
-                        bytes=part_bytes
-                    )
-                else:
-                    req = functions.upload.SaveFilePartRequest(
-                        file_id=file_id,
-                        file_part=part_index,
-                        bytes=part_bytes
-                    )
+            if is_big:
+                req = functions.upload.SaveBigFilePartRequest(
+                    file_id=file_id,
+                    file_part=part_index,
+                    file_total_parts=total_parts,
+                    bytes=part_bytes
+                )
+            else:
+                req = functions.upload.SaveFilePartRequest(
+                    file_id=file_id,
+                    file_part=part_index,
+                    bytes=part_bytes
+                )
 
-                await rate_limiter.acquire(part_len)
-                res = await _send_part_req(req, assigned_slot)
-                if not res:
-                    raise RuntimeError(f"SavePartRequest returned False for part {part_index}")
+            inline_flood_attempts = 0
+            while True:
+                if failed_event.is_set():
+                    return
+                if self.shutdown_event and self.shutdown_event.is_set():
+                    raise asyncio.CancelledError()
+                if self.cancel_event.is_set():
+                    raise UploadCancelledException("Upload cancelled by user.")
+                if self.pause_event and self.pause_event.is_set():
+                    raise UploadPausedException("Upload paused by user.")
 
-            except errors.FloodWaitError as e:
-                failed_event.set()
-                logger.warning(f"FloodWait encountered: {e.seconds}s on task {self.task_id}")
-                raise FloodWaitException(e.seconds)
-            except (errors.FilePartMissingError, errors.FilePartsInvalidError) as e:
-                failed_event.set()
-                logger.error(f"Parts invalid on Telegram: {e}")
-                raise PartsExpiredException("Parts expired or invalid on Telegram DC.")
-            except asyncio.CancelledError:
-                self._raise_for_control_state(f"uploading part {part_index}")
-            except Exception as e:
-                failed_event.set()
-                raise e
+                slot_held = False
+                try:
+                    await rate_limiter.wait_for_flood_wait(should_abort=_should_abort_wait)
+                    await rate_limiter.acquire(part_len)
+                    await rate_limiter.acquire_rpc_slot(should_abort=_should_abort_wait)
+                    slot_held = True
+                    res = await _send_part_req(req, assigned_slot)
+                    if not res:
+                        raise RuntimeError(f"SavePartRequest returned False for part {part_index}")
+                    rate_limiter.record_chunk_success()
+                    break
+
+                except errors.FloodWaitError as e:
+                    # Short FloodWaits (<=60s): pause all workers globally & retry part inline
+                    # without tearing down sockets, burning retry_count, or flashing "Upload interrupted"!
+                    if e.seconds <= 60 and inline_flood_attempts < 8:
+                        inline_flood_attempts += 1
+                        wait_s = max(1.0, float(e.seconds) + 1.0)
+                        rate_limiter.trigger_flood_wait(wait_s)
+                        logger.info(
+                            f"Task {self.task_id}: Pacing {wait_s:.0f}s for Telegram FloodWait "
+                            f"(target RPCs now {rate_limiter.get_target_rpcs()}, inline retry {inline_flood_attempts}/8)."
+                        )
+                        if slot_held:
+                            await rate_limiter.release_rpc_slot()
+                            slot_held = False
+                        await rate_limiter.wait_for_flood_wait(should_abort=_should_abort_wait)
+                        continue
+                    failed_event.set()
+                    logger.warning(f"FloodWait encountered: {e.seconds}s on task {self.task_id}")
+                    raise FloodWaitException(e.seconds)
+                except (errors.FilePartMissingError, errors.FilePartsInvalidError) as e:
+                    failed_event.set()
+                    logger.error(f"Parts invalid on Telegram: {e}")
+                    raise PartsExpiredException("Parts expired or invalid on Telegram DC.")
+                except asyncio.CancelledError:
+                    if failed_event.is_set():
+                        return
+                    self._raise_for_control_state(f"uploading part {part_index}")
+                except Exception as e:
+                    if failed_event.is_set():
+                        return
+                    failed_event.set()
+                    raise e
+                finally:
+                    if slot_held:
+                        await rate_limiter.release_rpc_slot()
 
             now = time.time()
             should_flush = False

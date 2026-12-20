@@ -293,6 +293,12 @@ class QueueManager:
             async def progress_cb(info: Dict[str, Any]):
                 await self.broadcast("progress", info)
 
+            max_files = max(1, min(4, int(cfg.get("max_simultaneous_files", 1))))
+            req_sockets = max(1, min(4, int(cfg.get("parallel_mtproto_sockets", 3))))
+            per_file_sockets = req_sockets if max_files == 1 else max(1, min(req_sockets, 2))
+            req_chunks = max(1, min(12, int(cfg.get("max_concurrent_chunks", 4))))
+            per_file_chunks = req_chunks if max_files == 1 else max(1, min(req_chunks, 4))
+
             uploader = ResumableUploader(
                 client=client,
                 task_id=task_id,
@@ -300,8 +306,8 @@ class QueueManager:
                 cancel_event=cancel_event,
                 pause_event=pause_event,
                 shutdown_event=self._stop_event,
-                max_concurrent=int(cfg.get("max_concurrent_chunks", 4)),
-                parallel_sockets=max(1, min(4, int(cfg.get("parallel_mtproto_sockets", 3)))),
+                max_concurrent=per_file_chunks,
+                parallel_sockets=per_file_sockets,
                 include_filename_in_caption=bool(cfg.get("include_filename_in_caption", True)),
                 before_send_gate=_before_send_gate,
             )
@@ -340,9 +346,15 @@ class QueueManager:
 
         except FloodWaitException as e:
             wait_sec = e.seconds + 2
-            logger.warning(f"Task #{task_id} FloodWait: waiting {wait_sec}s before auto-resume")
+            rate_limiter.trigger_flood_wait(wait_sec)
+            logger.warning(f"Task #{task_id} FloodWait: waiting {wait_sec}s before auto-resume (no retry consumed)")
             next_retry = time.time() + wait_sec
-            await db.increment_task_retry(task_id, f"FloodWait: resuming in {wait_sec}s", next_retry)
+            await db.update_task_status(
+                task_id,
+                status="retrying",
+                error_message=f"Telegram FloodWait: resuming in {wait_sec}s",
+                next_retry_at=next_retry,
+            )
             await self.broadcast("task_retrying", {
                 "task_id": task_id,
                 "error": f"Telegram rate limit: resuming in {wait_sec}s",
@@ -399,6 +411,10 @@ class QueueManager:
 
                 if len(self._active_tasks) >= max_files:
                     await self._wait_or_wakeup(1.0)
+                    continue
+
+                if rate_limiter.flood_wait_remaining() > 0:
+                    await self._wait_or_wakeup(min(1.5, rate_limiter.flood_wait_remaining()))
                     continue
 
                 # 1. Fetch pending, interrupted, or ready-to-retry tasks in strict order

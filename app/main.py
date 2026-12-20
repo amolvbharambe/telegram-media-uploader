@@ -358,8 +358,8 @@ async def get_status():
         "auth": auth_status,
         "stats": stats,
         "queue_paused": queue_manager.is_queue_paused,
-        "app_version": "1.7.0",
-        "app_build": 7,
+        "app_version": "1.7.1",
+        "app_build": 8,
         "creator": _load_creator_profile(),
         "config": {
             "api_id": bool(cfg.get("api_id")),
