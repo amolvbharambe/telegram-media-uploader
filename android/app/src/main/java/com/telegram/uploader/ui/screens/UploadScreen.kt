@@ -17,6 +17,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -1049,33 +1050,125 @@ fun UploadScreen(
         }
     }
 
-    // Duplicate Scanner Dialog
+    // Duplicate Scanner Dialog (with Delete Extra Copy for indexed duplicates with saved message IDs)
     if (showDuplicateDialog) {
-        val knownInGroup = remember(targetChat) { dbHelper.getKnownSignaturesByChat(targetChat) }
+        var dupRefreshTick by remember { mutableStateOf(0) }
+        var deletingKey by remember { mutableStateOf<String?>(null) }
+        val knownInGroup = remember(targetChat, dupRefreshTick) { dbHelper.getKnownSignaturesByChat(targetChat) }
         val localCount = knownInGroup.count { it.telegramMessageId != null }
+        val duplicateGroups = remember(knownInGroup) {
+            knownInGroup
+                .filter { it.fileName.isNotBlank() }
+                .groupBy { "${it.fileName.trim().lowercase()}|${it.fileSize}" }
+                .values
+                .filter { grp -> grp.mapNotNull { it.telegramMessageId }.distinct().size >= 2 }
+                .map { grp ->
+                    val uniqueMsgs = grp.mapNotNull { it.telegramMessageId }.distinct().sorted()
+                    Triple(grp.first().fileName, grp.first().fileSize, uniqueMsgs)
+                }
+        }
         AlertDialog(
             onDismissRequest = { showDuplicateDialog = false },
             title = {
                 Text("🔍 Group Media Scanner", fontWeight = FontWeight.Bold, color = TextPrimary)
             },
             text = {
-                Column {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Text(
                         text = "Destination: $targetChat",
                         fontSize = 12.sp,
                         color = TextSecondary
                     )
-                    Spacer(modifier = Modifier.height(8.dp))
                     Text(
                         text = "Total Indexed in this Group: ${knownInGroup.size} files ($localCount with msg ID)",
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = TelegramLightBlue
                     )
-                    Spacer(modifier = Modifier.height(8.dp))
+                    if (duplicateGroups.isNotEmpty()) {
+                        Text(
+                            text = "Duplicate Copies Found (${duplicateGroups.size}):",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = AccentAmber
+                        )
+                        duplicateGroups.take(6).forEach { (fname, fsize, msgIds) ->
+                            val extraMsgIds = msgIds.drop(1)
+                            val rowKey = "$fname|$fsize"
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(TelegramSecondaryBg)
+                                    .padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "$fname (${formatBytes(fsize)})",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = TextPrimary
+                                )
+                                Text(
+                                    text = "Msg IDs: ${msgIds.joinToString(", ") { "#$it" }}",
+                                    fontSize = 10.sp,
+                                    color = TextSecondary
+                                )
+                                Button(
+                                    onClick = {
+                                        val token = dbHelper.getSetting("bot_token", "")
+                                        if (token.isEmpty()) {
+                                            Toast.makeText(context, "Connect Bot Token in Settings first.", Toast.LENGTH_SHORT).show()
+                                            return@Button
+                                        }
+                                        deletingKey = rowKey
+                                        scope.launch {
+                                            var deleted = 0
+                                            var lastErr: String? = null
+                                            for (mid in extraMsgIds) {
+                                                val res = telegramClient.deleteMessage(token, targetChat, mid)
+                                                if (res.isSuccess) deleted++ else lastErr = res.exceptionOrNull()?.message
+                                            }
+                                            deletingKey = null
+                                            dupRefreshTick++
+                                            val msg = when {
+                                                deleted == extraMsgIds.size -> "Deleted $deleted extra duplicate message(s)!"
+                                                deleted > 0 -> "Deleted $deleted/${extraMsgIds.size}; error: ${lastErr ?: "permission denied"}"
+                                                else -> "Delete failed (bot needs Admin Delete permission & <48h age): ${lastErr ?: "denied"}"
+                                            }
+                                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                        }
+                                    },
+                                    enabled = deletingKey != rowKey,
+                                    colors = ButtonDefaults.buttonColors(containerColor = AccentRed.copy(alpha = 0.85f)),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.height(28.dp),
+                                    shape = RoundedCornerShape(4.dp)
+                                ) {
+                                    Text(
+                                        text = if (deletingKey == rowKey) "Deleting..." else "🗑 Delete Extra Copy (${extraMsgIds.size})",
+                                        fontSize = 10.sp,
+                                        color = TextPrimary
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "No indexed duplicate message IDs found in this group.",
+                            fontSize = 12.sp,
+                            color = AccentGreen
+                        )
+                    }
                     Text(
-                        text = "Selected media is checked against uploads from this phone and any history synced from your Mac app.",
-                        fontSize = 12.sp,
+                        text = "Note: Telegram's Bot API cannot read unseen older chat history; checks use local + synced Mac/Cloud records.",
+                        fontSize = 11.sp,
                         color = TextMuted
                     )
                 }

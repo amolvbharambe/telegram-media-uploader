@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Telegram Resumable Media Uploader</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=4.4">
+  <link rel="stylesheet" href="/static/css/style.css?v=4.6">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🚀</text></svg>">
 </head>
 <body>
@@ -27,6 +27,9 @@
       <div class="header-stats" style="display: flex; align-items: center; gap: 0.55rem; flex-wrap: wrap; justify-content: flex-end;">
         <button type="button" id="btn-pin-topbar" class="btn btn-secondary btn-sm pin-toggle-btn is-pinned" onclick="toggleTopBarPin()" title="Pin or unpin top options, stats, and tabs while scrolling" style="border-radius: 9999px; padding: 5px 12px; font-weight: 600;">📌 Pinned</button>
         <button type="button" id="btn-toggle-active-dock" class="btn btn-secondary btn-sm pin-toggle-btn is-pinned" onclick="toggleActiveDock()" title="Keep currently uploading file(s) always visible across all tabs" style="border-radius: 9999px; padding: 5px 11px; font-weight: 600;">👁 Active On</button>
+        <button type="button" id="header-btn-settings" class="btn btn-secondary btn-sm" onclick="switchTab('settings')" title="Open Telegram, Engine, Themes &amp; Reminders Settings" style="border-radius: 9999px; padding: 5px 11px; font-weight: 600;">⚙️ Settings</button>
+        <button type="button" id="header-btn-guide" class="btn btn-secondary btn-sm" onclick="openUserGuideModal()" title="Open in-app End-User Guide (install, setup, features &amp; FAQ)" style="border-radius: 9999px; padding: 5px 11px; font-weight: 600;">📖 Guide</button>
+        <button type="button" id="header-btn-about" class="btn btn-secondary btn-sm" onclick="openAboutModal()" title="View Version, Recent Changes, Version History, Tips &amp; About" style="border-radius: 9999px; padding: 5px 11px; font-weight: 600;">ℹ️ About v1.7.3</button>
         <button type="button" id="header-btn-pause-all" class="btn btn-secondary btn-sm" onclick="pauseAllQueue()" title="Pause all uploads & keep saved chunk progress to shift or finish later" style="border-radius: 9999px; padding: 5px 12px; font-weight: 600;">⏸ Pause All</button>
         <button type="button" id="header-btn-resume-all" class="btn btn-primary btn-sm" onclick="resumeAllQueue()" title="Resume all paused uploads from their saved chunks" style="border-radius: 9999px; padding: 5px 12px; font-weight: 600;">▶ Resume All</button>
         <a href="/download/app.apk" class="btn btn-secondary btn-sm" style="display: flex; align-items: center; gap: 0.4rem; text-decoration: none; font-size: 0.78rem; padding: 4px 10px; border-radius: 9999px;" download>
@@ -61,7 +64,7 @@
         <div class="stat-card">
           <span class="stat-label">Upload Engine</span>
           <span class="stat-value" style="font-size: 1.05rem; color: var(--tg-blue);">MTProto Resumable</span>
-          <span id="stat-engine-sub" class="stat-sub">3x parallel sockets &bull; v1.7.1 (Build 8)</span>
+          <span id="stat-engine-sub" class="stat-sub">3x parallel sockets &bull; v1.7.3 (Build 10)</span>
         </div>
       </div>
 
@@ -624,16 +627,18 @@
 
             <div>
               <strong style="font-size: 0.88rem; color: var(--text-primary);">ℹ️ About Telegram Media Uploader</strong>
-              <div id="about-version-line" style="font-size: 0.8rem; color: var(--tg-blue); font-weight: 600; margin-top: 0.25rem;">Version v1.7.1 (Build 8)</div>
+              <div id="about-version-line" style="font-size: 0.8rem; color: var(--tg-blue); font-weight: 600; margin-top: 0.25rem;">Version v1.7.3 (Build 10)</div>
               <div id="about-creator-line" style="font-size: 0.78rem; color: var(--text-secondary); margin-top: 0.15rem;">Developed by Amol Vasant Bharambe (@amolvbharambe)</div>
+              <div style="margin-top: 0.5rem;">
+                <button type="button" class="btn btn-primary btn-sm" onclick="openUserGuideModal()">📖 Open End-User Guide</button>
+              </div>
               <div style="margin-top: 0.65rem;">
-                <strong style="font-size: 0.82rem; color: var(--text-primary);">✨ Recent Changes (v1.7.1 Build 8)</strong>
+                <strong style="font-size: 0.82rem; color: var(--text-primary);">✨ Recent Changes (v1.7.3 Build 10)</strong>
                 <ul class="about-list">
-                  <li>Shared global Telegram FloodWait cooldown + adaptive concurrent RPC cap (prevents burst retries &amp; socket drops).</li>
-                  <li>Short FloodWaits (&le; 60 s) pause and retry inline on the live socket without flashing &ldquo;Upload interrupted&rdquo; or burning retries.</li>
-                  <li>Always-in-sight Active Upload Dock, themes, daily reminder, ? help &amp; About.</li>
-                  <li>Filename in Telegram caption, 1–4 simultaneous uploads (auto-scaled safely), live QoS speed limit &amp; strict order + Skip Hold.</li>
-                  <li>Per-session reports (.txt/.csv/.json), Date filters, Search, Group filter &amp; Compact Table view.</li>
+                  <li>Added built-in in-app <strong>End-User Guide</strong> modal (accessible from top bar, About &amp; macOS <strong>Help</strong> menu).</li>
+                  <li>Encrypted macOS Bot Token &amp; custom API Hash in <strong>macOS Keychain</strong> via stdin pipe (plus <code>chmod 600</code> on <code>config.json</code>).</li>
+                  <li>Fixed strict-order deadlock at 100% with <strong>⏳ HELD (ORDER)</strong> badge &amp; direct <strong>⏭ Skip</strong> button.</li>
+                  <li>Global FloodWait cooldown, adaptive RPC pacing, Active Upload Dock, themes, daily reminder, QoS &amp; session reports.</li>
                 </ul>
               </div>
             </div>
@@ -650,6 +655,8 @@
               <details style="margin-top: 0.65rem; font-size: 0.76rem; color: var(--text-secondary);">
                 <summary style="cursor: pointer; font-weight: 600; color: var(--text-primary);">📜 Version History</summary>
                 <ul class="about-list" style="margin-top: 0.3rem;">
+                  <li><strong>v1.7.3 (Build 10):</strong> In-app End-User Guide, macOS Keychain secret storage + chmod 600 config.json &amp; Help menu entry.</li>
+                  <li><strong>v1.7.2 (Build 9):</strong> Fixed strict-order deadlock at 100%, added HELD (ORDER) badge + Skip Hold button, top-bar Settings/About pills &amp; macOS Settings/Help menus.</li>
                   <li><strong>v1.7.1 (Build 8):</strong> Global FloodWait cooldown, adaptive RPC pacing, inline retry without dropping parallel sockets or burning retry_count.</li>
                   <li><strong>v1.7.0 (Build 7):</strong> Active dock, themes, reminders, ? help, About, QoS, reports, simultaneous uploads, strict order, search/date filters, filename captions.</li>
                   <li><strong>v1.6.0 (Build 6):</strong> Sort Order picker, .zip/.dmg/.pkg builds, 0-token <code>build_all.sh</code>.</li>
@@ -713,9 +720,113 @@
     </div>
   </div>
 
+  <!-- About, Version, Recent Changes, History & Tips Modal -->
+  <div id="about-modal" class="modal" style="display: none;">
+    <div class="modal-backdrop" onclick="closeAboutModal()"></div>
+    <div class="modal-content" style="max-width: 600px; width: 92%; max-height: 85vh; overflow-y: auto;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.8rem; border-bottom: 1px solid var(--border-color); padding-bottom: 0.6rem;">
+        <div>
+          <h3 style="font-size: 1.05rem; margin: 0;">ℹ️ About Telegram Media Uploader</h3>
+          <div id="about-modal-version" style="font-size: 0.8rem; color: var(--tg-blue); font-weight: 600; margin-top: 2px;">Version v1.7.3 (Build 10)</div>
+          <div id="about-modal-creator" style="font-size: 0.76rem; color: var(--text-secondary);">Developed by Amol Vasant Bharambe (@amolvbharambe)</div>
+        </div>
+        <button type="button" onclick="closeAboutModal()" style="background: none; border: none; font-size: 1.25rem; color: var(--text-muted); cursor: pointer;">✕</button>
+      </div>
+      <div style="display: flex; gap: 0.45rem; flex-wrap: wrap; margin-bottom: 0.85rem;">
+        <button type="button" class="btn btn-primary btn-sm" onclick="closeAboutModal(); openUserGuideModal();">📖 End-User Guide</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="closeAboutModal(); switchTab('settings');">⚙️ Settings &amp; Themes</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="closeAboutModal(); openHelp('queue_qos');">❓ Help</button>
+      </div>
+      <div id="about-modal-recent" style="margin-bottom: 0.85rem;">
+        <strong style="font-size: 0.85rem; color: var(--text-primary);">✨ Recent Changes (v1.7.3 Build 10)</strong>
+        <ul class="about-list" style="margin-top: 0.3rem;">
+          <li>Added built-in in-app <strong>End-User Guide</strong> modal &amp; macOS <strong>Help → End-User Guide…</strong> menu item.</li>
+          <li>Stored Bot Token &amp; custom API Hash inside <strong>macOS Keychain</strong> (auto-migrates plaintext tokens, <code>chmod 600</code> fallback).</li>
+          <li>Strict-order deadlock fix at 100% with <strong>⏳ HELD (ORDER)</strong> badge &amp; direct <strong>⏭ Skip</strong> button.</li>
+          <li>Global FloodWait cooldown, adaptive RPC cap &amp; inline retry on live sockets.</li>
+        </ul>
+      </div>
+      <div id="about-modal-tips" style="margin-bottom: 0.85rem;">
+        <strong style="font-size: 0.85rem; color: var(--text-primary);">💡 Tips &amp; Tricks</strong>
+        <ul class="about-list" style="margin-top: 0.3rem;">
+          <li><strong>Want speed without stalls?</strong> Use <em>Simultaneous Files = 1–2</em>, <em>Concurrent Chunks = 4–6</em>, <em>Parallel Sockets = 3</em>.</li>
+          <li><strong>Order vs Speed:</strong> Tap <strong>⏭ Skip</strong> on a retrying or held item to release later files right away.</li>
+          <li><strong>Live Bandwidth Control:</strong> Adjust <em>🚦 QoS</em> in Queue anytime mid-upload.</li>
+        </ul>
+      </div>
+      <details id="about-modal-history" open style="font-size: 0.78rem; color: var(--text-secondary);">
+        <summary style="cursor: pointer; font-weight: 600; color: var(--text-primary);">📜 Version History</summary>
+        <ul class="about-list" style="margin-top: 0.3rem;">
+          <li><strong>v1.7.3 (Build 10):</strong> In-app End-User Guide, macOS Keychain storage + chmod 600 config.json.</li>
+          <li><strong>v1.7.2 (Build 9):</strong> Deadlock fix for strict-order gate, HELD (ORDER) badge + Skip, top-bar Settings/About pills &amp; macOS menus.</li>
+          <li><strong>v1.7.1 (Build 8):</strong> Global FloodWait cooldown, adaptive RPC pacing &amp; inline retry.</li>
+          <li><strong>v1.7.0 (Build 7):</strong> Active dock, themes, reminders, ? help, About, QoS, reports, simultaneous uploads &amp; strict order.</li>
+          <li><strong>v1.6.0 (Build 6):</strong> Sort Order picker, .zip/.dmg/.pkg builds, 0-token <code>build_all.sh</code>.</li>
+          <li><strong>v1.5.0 (Build 5):</strong> Full Queue history, pinned active card, 2–4 parallel MTProto sockets.</li>
+        </ul>
+      </details>
+    </div>
+  </div>
+
+  <!-- In-App End-User Guide Modal -->
+  <div id="user-guide-modal" class="modal" style="display: none;">
+    <div class="modal-backdrop" onclick="closeUserGuideModal()"></div>
+    <div class="modal-content" style="max-width: 680px; width: 92%; max-height: 86vh; overflow-y: auto;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.8rem; border-bottom: 1px solid var(--border-color); padding-bottom: 0.6rem;">
+        <div>
+          <h3 style="font-size: 1.05rem; margin: 0;">📖 End-User Guide</h3>
+          <div id="guide-modal-version" style="font-size: 0.78rem; color: var(--tg-blue); font-weight: 600; margin-top: 2px;">v1.7.3 (Build 10)</div>
+        </div>
+        <button type="button" onclick="closeUserGuideModal()" style="background: none; border: none; font-size: 1.25rem; color: var(--text-muted); cursor: pointer;">✕</button>
+      </div>
+      <div style="font-size: 0.83rem; color: var(--text-secondary); line-height: 1.55; display: flex; flex-direction: column; gap: 0.85rem;">
+        <div>
+          <strong style="color: var(--text-primary);">1. Install, Upgrade &amp; Uninstall (macOS / Windows)</strong>
+          <ul class="about-list" style="margin-top: 0.25rem;">
+            <li><strong>macOS:</strong> Use <code>AppleSilicon</code> on M1–M4+ Macs or <code>Intel</code> on older x86_64 Macs (<code>.dmg</code>, <code>.pkg</code>, or <code>.zip</code>). To upgrade in place, quit the app and replace <code>/Applications/Telegram Uploader.app</code>; your queue &amp; history stay safe in <code>~/Library/Application Support/TelegramUploader/data/</code>.</li>
+            <li><strong>Windows x64:</strong> Run the Inno Setup installer (per-user install, no admin required) or extract the portable <code>.zip</code>. Data lives in <code>%APPDATA%\TelegramUploader\data\</code>.</li>
+            <li><strong>Uninstall:</strong> Remove the app from Applications (or Windows Installed Apps). Optionally delete the data folder above only if you want to erase local history &amp; sessions — Telegram messages and original disk files are never touched.</li>
+          </ul>
+        </div>
+        <div>
+          <strong style="color: var(--text-primary);">2. First-Time Setup (Bot Token or Personal Phone)</strong>
+          <ul class="about-list" style="margin-top: 0.25rem;">
+            <li><strong>Bot Mode:</strong> Message <code>@BotFather</code> → <code>/newbot</code>, copy token, paste in <strong>Settings</strong>, and click Connect. Add the bot to your group/channel and send <code>/start</code> once.</li>
+            <li><strong>Personal Account Mode:</strong> Enter API ID &amp; Hash from <code>my.telegram.org</code> + phone number + OTP (+ 2FA if enabled) to upload directly to <strong>Saved Messages</strong> or personal chats.</li>
+          </ul>
+        </div>
+        <div>
+          <strong style="color: var(--text-primary);">3. Key Features &amp; Speed Tuning</strong>
+          <ul class="about-list" style="margin-top: 0.25rem;">
+            <li><strong>Resumable MTProto Engine:</strong> Tracks every uploaded chunk in SQLite — survives drops, restarts &amp; sleeps without starting over.</li>
+            <li><strong>Recommended Speed Settings:</strong> Start with <em>Simultaneous Files = 1–2</em>, <em>Concurrent Chunks = 4–6</em>, <em>Parallel Sockets = 3</em>. Global FloodWait cooldown &amp; adaptive RPC pacing handle rate limits silently.</li>
+            <li><strong>Strict Delivery Order:</strong> Later 100%-uploaded files show <strong>⏳ HELD (ORDER)</strong> while earlier retrying files run cleanly in freed slots. Tap <strong>⏭ Skip</strong> anytime to release immediately.</li>
+            <li><strong>Auto-Split (&le; 1.9 GB) &amp; Faststart:</strong> Stays under Free Telegram's 2 GB limit and remuxes videos losslessly for instant streaming.</li>
+            <li><strong>QoS, Filters &amp; Reports:</strong> Throttle live mid-upload, search/filter by Date/Group/Status, toggle Compact Table, export <code>.txt/.csv/.json</code> reports, switch Dark/AMOLED/Light/System themes, and sync with Android via Private Telegram Cloud Sync or trusted local Wi-Fi.</li>
+          </ul>
+        </div>
+        <div>
+          <strong style="color: var(--text-primary);">4. Security &amp; Privacy</strong>
+          <ul class="about-list" style="margin-top: 0.25rem;">
+            <li><strong>macOS Keychain:</strong> Bot Token &amp; custom API Hash are migrated into macOS Keychain via stdin pipe (never passed on shell argv); <code>config.json</code> is locked to <code>chmod 600</code>.</li>
+            <li><strong>Zero telemetry:</strong> All files, sessions, and databases remain strictly on your own computer. Local Wi-Fi sync on port <code>8080</code> should only be used on trusted private Wi-Fi or a private VPN.</li>
+          </ul>
+        </div>
+        <div>
+          <strong style="color: var(--text-primary);">5. Quick FAQ</strong>
+          <ul class="about-list" style="margin-top: 0.25rem;">
+            <li><strong>Seeing <code>⏳ HELD (ORDER)</code>?</strong> That file is 100% uploaded and waiting for an earlier retrying file so Telegram order stays exact. Tap <strong>⏭ Skip</strong> to deliver immediately.</li>
+            <li><strong>Old group missing?</strong> Send <code>/start</code> inside the group or enter its <code>-100...</code> ID and click <strong>+ Add</strong>.</li>
+            <li><strong>Disk space growing?</strong> Use <strong>🧹 Clear Upload Cache</strong> — original disk folders and delivered Telegram files are never deleted.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notification Container -->
   <div id="toast-container"></div>
 
-  <script src="/static/js/app.js?v=4.4"></script>
+  <script src="/static/js/app.js?v=4.6"></script>
 </body>
 </html>

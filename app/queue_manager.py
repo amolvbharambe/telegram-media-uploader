@@ -52,6 +52,9 @@ class QueueManager:
 
         # In-flight task control handles: task_id -> {cancel_event, pause_event, upload_task}
         self._active_tasks: Dict[int, Dict[str, Any]] = {}
+        # Tasks that finished 100% chunk upload and are parked waiting on strict delivery order
+        # (they use zero bandwidth/sockets, so they MUST NOT starve earlier retrying files!)
+        self._waiting_on_gate: Set[int] = set()
         self._is_running = False
         self._queue_paused = bool(load_config().get("queue_paused", False))
         self._cloud_sync_task: Optional[asyncio.Task] = None
@@ -74,6 +77,10 @@ class QueueManager:
                     logger.debug(f"Background cloud sync skipped: {e}")
 
         self._cloud_sync_task = asyncio.create_task(_run())
+
+    def get_held_task_ids(self) -> Set[int]:
+        """Returns task IDs currently parked at the strict delivery order gate (100% uploaded)."""
+        return set(self._waiting_on_gate)
 
     @property
     def is_queue_paused(self) -> bool:
@@ -277,7 +284,15 @@ class QueueManager:
                     return
                 blocked = await db.has_earlier_blocking_task(fresh)
                 if not blocked:
+                    if task_id in self._waiting_on_gate:
+                        self._waiting_on_gate.discard(task_id)
+                        await self.broadcast("task_gate_wait", {"task_id": task_id, "waiting": False})
                     return
+                if task_id not in self._waiting_on_gate:
+                    self._waiting_on_gate.add(task_id)
+                    # Wake the worker loop immediately so earlier retrying task(s) can use freed slot(s)
+                    self._wakeup_event.set()
+                    await self.broadcast("task_gate_wait", {"task_id": task_id, "waiting": True})
                 if not announced:
                     announced = True
                     await self.broadcast("status_update", {
@@ -392,6 +407,7 @@ class QueueManager:
             await self._write_session_report_safe(session_id)
 
         finally:
+            self._waiting_on_gate.discard(task_id)
             self._active_tasks.pop(task_id, None)
             self._wakeup_event.set()
 
@@ -409,7 +425,13 @@ class QueueManager:
                 max_files = max(1, min(4, int(cfg.get("max_simultaneous_files", 1))))
                 strict_order = bool(cfg.get("strict_delivery_order", True))
 
-                if len(self._active_tasks) >= max_files:
+                # Tasks parked at the strict-order delivery gate hold zero sockets/bandwidth;
+                # exclude them from slot count so earlier retrying tasks can never deadlock behind them.
+                gate_waiting_ids = set(self._waiting_on_gate)
+                active_bw_count = sum(1 for tid in self._active_tasks if tid not in gate_waiting_ids)
+                slots_free = max_files - active_bw_count
+
+                if slots_free <= 0:
                     await self._wait_or_wakeup(1.0)
                     continue
 
@@ -421,10 +443,12 @@ class QueueManager:
                 tasks = await db.get_pending_or_resumable_tasks()
                 now = time.time()
                 runnable_tasks = []
-                slots_free = max_files - len(self._active_tasks)
 
                 for t in tasks:
                     tid = t["id"]
+                    if tid in gate_waiting_ids and strict_order and len(gate_waiting_ids) >= max_files:
+                        # Gate already holds max_files later files — only dispatch earlier blocking tasks
+                        break
                     if tid in self._active_tasks:
                         continue
                     status = t["status"]

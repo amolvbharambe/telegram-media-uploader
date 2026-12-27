@@ -284,8 +284,8 @@ class TestApiAndQueue(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status_res.status_code, 200)
         body = status_res.json()
         self.assertEqual(body["config"]["parallel_mtproto_sockets"], 3)
-        self.assertEqual(body["app_version"], "1.7.1")
-        self.assertEqual(body["app_build"], 8)
+        self.assertEqual(body["app_version"], "1.7.3")
+        self.assertEqual(body["app_build"], 10)
 
     async def test_upload_local_and_scan_sort_order(self):
         sort_dir = DATA_DIR / "sort_order_test"
@@ -392,6 +392,71 @@ class TestApiAndQueue(unittest.IsolatedAsyncioTestCase):
             for tid in created_ids:
                 await db.delete_task(tid)
             save_config({"queue_paused": False})
+
+    async def test_strict_order_gate_does_not_deadlock_when_earlier_tasks_retry(self):
+        """When max_simultaneous_files=4 are parked at the order gate, earlier retrying tasks must still get slots."""
+        save_config({
+            "queue_paused": False,
+            "max_simultaneous_files": 4,
+            "strict_delivery_order": True,
+        })
+        sid = "session_deadlock_regression"
+        created_ids = []
+        orig_active = dict(queue_manager._active_tasks)
+        orig_waiting = set(queue_manager._waiting_on_gate)
+        try:
+            # 4 earlier tasks ready to retry
+            earlier_ids = []
+            for idx in range(1, 5):
+                tid = await db.create_task(
+                    str(self.sample_file), f"early_{idx}.mp4", 100, 9900 + idx, "-100999",
+                    session_id=sid, sequence_order=idx
+                )
+                await db.update_task_status(tid, status="retrying", error_message="Retry", next_retry_at=0)
+                earlier_ids.append(tid)
+                created_ids.append(tid)
+
+            # 4 later tasks parked at 100% in _waiting_on_gate
+            parked_ids = []
+            for idx in range(5, 9):
+                tid = await db.create_task(
+                    str(self.sample_file), f"later_{idx}.mp4", 100, 9900 + idx, "-100999",
+                    session_id=sid, sequence_order=idx
+                )
+                await db.update_task_status(tid, status="uploading")
+                parked_ids.append(tid)
+                created_ids.append(tid)
+                queue_manager._active_tasks[tid] = {"cancel_event": asyncio.Event(), "pause_event": asyncio.Event(), "upload_task": None}
+                queue_manager._waiting_on_gate.add(tid)
+
+            # 9th queued task past the gate must NOT be picked while gate already holds max_files
+            extra_id = await db.create_task(
+                str(self.sample_file), "extra_9.mp4", 100, 9909, "-100999",
+                session_id=sid, sequence_order=9
+            )
+            created_ids.append(extra_id)
+
+            # API must mark parked tasks as held_for_order
+            tasks_res = self.client.get("/api/tasks").json()
+            by_id = {t["id"]: t for t in tasks_res["tasks"]}
+            for pid in parked_ids:
+                self.assertTrue(by_id[pid]["held_for_order"])
+            for eid in earlier_ids:
+                self.assertFalse(by_id[eid]["held_for_order"])
+
+            # Verify slot math releases all 4 slots for earlier blocking tasks
+            gate_waiting = set(queue_manager._waiting_on_gate)
+            active_bw = sum(1 for tid in queue_manager._active_tasks if tid not in gate_waiting)
+            self.assertEqual(active_bw, 0)
+            self.assertEqual(4 - active_bw, 4)
+        finally:
+            queue_manager._active_tasks.clear()
+            queue_manager._active_tasks.update(orig_active)
+            queue_manager._waiting_on_gate.clear()
+            queue_manager._waiting_on_gate.update(orig_waiting)
+            for tid in created_ids:
+                await db.delete_task(tid)
+            save_config({"max_simultaneous_files": 1})
 
 if __name__ == "__main__":
     unittest.main()

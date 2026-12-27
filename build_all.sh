@@ -5,7 +5,8 @@ set -euo pipefail
 # Usage:
 #   ./build_all.sh                                  # Build macOS (.zip/.dmg/.pkg) + Android (.apk)
 #   ./build_all.sh --mac-only --formats dmg         # Build macOS .dmg only
-#   ./build_all.sh --android-only                   # Build Android APK only
+#   ./build_all.sh --android-only                   # Build Android debug APK only
+#   ./build_all.sh --android-only --personal        # Build non-debuggable Android personal APK only
 #   ./build_all.sh --tests                          # Also run Python unit tests in temp dir
 #   ./build_all.sh --pdf docs/guide.md              # Also render Markdown -> PDF locally via md2pdf
 #   ./build_all.sh --install-mac                    # Also copy macos/dist app into /Applications (opt-in)
@@ -14,6 +15,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DO_MAC=1
 DO_ANDROID=1
+ANDROID_PERSONAL=0
 DO_TESTS=0
 INSTALL_MAC=0
 INSTALL_APK=0
@@ -30,6 +32,10 @@ while [ $# -gt 0 ]; do
             ;;
         --android-only)
             DO_MAC=0
+            shift
+            ;;
+        --personal)
+            ANDROID_PERSONAL=1
             shift
             ;;
         --arch)
@@ -99,18 +105,29 @@ if [ "$DO_ANDROID" -eq 1 ]; then
     GRADLE_FILE="$ROOT_DIR/android/app/build.gradle.kts"
     ANDROID_VER="$(grep -E 'versionName\s*=' "$GRADLE_FILE" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
     ANDROID_CODE="$(grep -E 'versionCode\s*=' "$GRADLE_FILE" | head -n 1 | sed -E 's/[^0-9]//g')"
-    STAMPED_APK="$ROOT_DIR/TelegramUploader_v${ANDROID_VER}_Build${ANDROID_CODE}.apk"
 
-    echo "==> Building Android APK v${ANDROID_VER} (Build ${ANDROID_CODE})..."
-    if ! "$ROOT_DIR/android/gradlew" -p "$ROOT_DIR/android" assembleDebug --no-daemon --offline -q; then
-        echo "    Offline Gradle cache miss; retrying online..."
-        "$ROOT_DIR/android/gradlew" -p "$ROOT_DIR/android" assembleDebug --no-daemon -q
+    if [ "$ANDROID_PERSONAL" -eq 1 ]; then
+        STAMPED_APK="$ROOT_DIR/TelegramUploader_v${ANDROID_VER}_Build${ANDROID_CODE}_Personal.apk"
+        echo "==> Building Android Personal APK (non-debuggable) v${ANDROID_VER} (Build ${ANDROID_CODE})..."
+        if ! "$ROOT_DIR/android/gradlew" -p "$ROOT_DIR/android" assemblePersonal --no-daemon --offline -q; then
+            echo "    Offline Gradle cache miss; retrying online..."
+            "$ROOT_DIR/android/gradlew" -p "$ROOT_DIR/android" assemblePersonal --no-daemon -q
+        fi
+        BUILT_APK="$ROOT_DIR/android/app/build/outputs/apk/personal/app-personal.apk"
+        cp "$BUILT_APK" "$STAMPED_APK"
+        ls -lh "$STAMPED_APK"
+    else
+        STAMPED_APK="$ROOT_DIR/TelegramUploader_v${ANDROID_VER}_Build${ANDROID_CODE}.apk"
+        echo "==> Building Android APK v${ANDROID_VER} (Build ${ANDROID_CODE})..."
+        if ! "$ROOT_DIR/android/gradlew" -p "$ROOT_DIR/android" assembleDebug --no-daemon --offline -q; then
+            echo "    Offline Gradle cache miss; retrying online..."
+            "$ROOT_DIR/android/gradlew" -p "$ROOT_DIR/android" assembleDebug --no-daemon -q
+        fi
+        BUILT_APK="$ROOT_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
+        cp "$BUILT_APK" "$STAMPED_APK"
+        cp "$BUILT_APK" "$ROOT_DIR/telegram-uploader.apk"
+        ls -lh "$STAMPED_APK" "$ROOT_DIR/telegram-uploader.apk"
     fi
-
-    BUILT_APK="$ROOT_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
-    cp "$BUILT_APK" "$STAMPED_APK"
-    cp "$BUILT_APK" "$ROOT_DIR/telegram-uploader.apk"
-    ls -lh "$STAMPED_APK" "$ROOT_DIR/telegram-uploader.apk"
 fi
 
 if [ -n "$PDF_SRC" ]; then

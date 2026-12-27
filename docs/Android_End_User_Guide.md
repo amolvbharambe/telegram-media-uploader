@@ -1,6 +1,6 @@
 # Telegram Media Uploader for Android — End-User Guide
 
-**App Version:** `v1.12.1` (`Build 18`)  
+**App Version:** `v1.12.2` (`Build 19`)  
 **Requirements:** Android 8.0+ (`minSdk 26`, tested target Android 15 / `targetSdk 35`)  
 **Privacy:** 100% private & self-hosted — zero telemetry, zero ads, zero third-party cloud tracking.
 
@@ -11,7 +11,7 @@
 ## 1. Install, Upgrade & Uninstall
 
 ### Installing the APK (First Time)
-1. Download `TelegramUploader_v1.12.1_Build18.apk` from the official release page (or from a trusted copy).
+1. Download `TelegramUploader_v1.12.2_Build19.apk` from the official release page (or from a trusted copy).
 2. Tap the downloaded `.apk` file on your Android phone.
 3. If Android asks, enable **Install unknown apps** for your browser or file manager, then tap **Install**.
 4. **Play Protect notice:** Community/sideloaded builds are signed with a developer key rather than distributed on Google Play, so Android Play Protect may show an *"Unknown developer"* or *"More details → Install anyway"* prompt. Only install APKs from sources you trust.
@@ -67,7 +67,7 @@
 - **Duplicate Scanner & Auto-Skip:**
   - Compares file names and byte sizes (plus faststart-remux video tolerance) against uploads from this phone and any synced Mac history.
   - Tap **⚡ Skip Duplicates** on the warning banner or leave **Auto-skip duplicate files** checked.
-  - Tap **🔍 Check Duplicates** to see how many files are indexed for the selected destination.
+  - Tap **🔍 Check Duplicates** to see how many files are indexed for the selected destination — and delete extra copies (**🗑 Delete Extra Copy**) for indexed duplicate `#message IDs` when your bot has Admin Delete permission *(Bot API cannot read older unseen chat history)*.
 - **Send as Original File / Document:**
   - Sends uncompressed bytes (`sendDocument`) preserving exact original resolution and file size.
   - **Automatic protection:** Images larger than `10 MB`, non-web formats (such as `HEIC`/`HEIF`/`DNG`/`RAW`), or ultra-high-resolution images where `width + height > 10,000 px` are routed as documents automatically so Telegram never rejects or compresses them.
@@ -84,12 +84,12 @@
   - Global **⏸ Pause All** / **▶ Resume All**.
   - **Retry Failed** / **Clear Failed** and **Clear Finished**.
   - **✕ Cancel Queued** safely cancels waiting/retrying items only (never deletes delivered Telegram messages or gallery originals).
-- **Live QoS Speed Limit:** Tap `∞ Max`, `1 MB/s`, `2 MB/s`, `5 MB/s`, or `10 MB/s` mid-upload to free bandwidth immediately for calls or streaming without restarting.
+- **Live QoS Speed Limit:** Tap `∞ Max`, `1 MB/s`, `2 MB/s`, `5 MB/s`, `10 MB/s`, or **Custom** (type any MB/s like `0.5`, `3`, or `15` and tap **Apply**) mid-upload to free bandwidth immediately without restarting.
 - **Strict Telegram Delivery Order:** Keeps later queued files waiting if an earlier file fails and retries so message order in Telegram stays intact. Tap **⏭ Skip** on any retrying item to let later items go ahead immediately.
-- **Search, Date & Status Filters:**
+- **Search, Group, Compact View, Date & Status Filters:**
   - Search by filename, group name, caption, task ID, or Telegram `#message ID`.
-  - Filter by Date (`All Dates`, `Today`, `Yesterday`, `7 Days`, or pick any date from the calendar).
-  - Filter by Status (`All`, `Active`, `Paused`, `Failed`, `Done`, `Cancelled`).
+  - Filter by **Group / Chat dropdown** and toggle **🗂 Compact ↔ 🃏 Cards** view.
+  - Filter by Date (`All Dates`, `Today`, `Yesterday`, `7 Days`, or pick any date from the calendar), toggle **📌 Always Active** so live items stay visible while browsing past history, and filter by Status (`All`, `Active`, `Paused`, `Failed`, `Done`, `Cancelled`).
 - **Session Reports:** Tap **📄 Session Reports** to generate and share plain-text `.txt` summaries (`.csv` and `.json` copies are also saved inside private app storage) showing completed, failed, cancelled, paused, and retried counts.
 
 ### Settings Tab

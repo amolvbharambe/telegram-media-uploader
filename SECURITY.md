@@ -7,6 +7,7 @@ Telegram Media Uploader is a self-hosted personal tool designed to upload media 
 
 ## Credential Protection
 - **Android (`v1.12.1+`):** Bot tokens are encrypted locally via **Android Keystore (AES-256-GCM)** with `android:allowBackup="false"` so cloud/ADB backups cannot copy credentials.
+- **macOS (`v1.7.3+`):** Bot tokens and custom API Hashes migrate automatically into **macOS Keychain** via `security -i` stdin pipe (never passed on shell command lines), with `chmod 600` enforced on `config.json`.
 - **Desktop / Self-Hosted:** Never commit `data/`, `*.session`, `config.json`, or raw bot tokens. If a token is ever exposed, revoke it immediately via `@BotFather` (`/mybots` → API Token → Revoke).
 
 ## Reporting a Vulnerability

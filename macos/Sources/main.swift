@@ -433,6 +433,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         statusItem.button?.title = "TG Uploader"
         let menu = NSMenu()
         menu.addItem(withTitle: "Show Window", action: #selector(showMainWindow), keyEquivalent: "")
+        menu.addItem(withTitle: "Settings…", action: #selector(openSettingsFromMenu), keyEquivalent: ",")
+        menu.addItem(withTitle: "About & Version…", action: #selector(showAbout), keyEquivalent: "")
+        menu.addItem(NSMenuItem.separator())
         menu.addItem(withTitle: "⏸ Pause All Uploads", action: #selector(pauseAllFromMenu), keyEquivalent: "")
         menu.addItem(withTitle: "▶ Resume All Uploads", action: #selector(resumeAllFromMenu), keyEquivalent: "")
         menu.addItem(NSMenuItem.separator())
@@ -451,6 +454,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "About Telegram Uploader", action: #selector(showAbout), keyEquivalent: "")
+        appMenu.addItem(withTitle: "Settings…", action: #selector(openSettingsFromMenu), keyEquivalent: ",")
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "🧹 Clear Upload Cache...", action: #selector(clearCacheFromMenu), keyEquivalent: "")
         appMenu.addItem(withTitle: "Open Data Folder in Finder", action: #selector(openDataFolder), keyEquivalent: "")
@@ -479,6 +483,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenuItem.submenu = editMenu
+
+        // Help Menu (End-User Guide, Recent Changes, Version History, Tips & Tricks)
+        let helpMenuItem = NSMenuItem()
+        mainMenu.addItem(helpMenuItem)
+        let helpMenu = NSMenu(title: "Help")
+        helpMenu.addItem(withTitle: "End-User Guide…", action: #selector(openUserGuideFromMenu), keyEquivalent: "?")
+        helpMenu.addItem(NSMenuItem.separator())
+        helpMenu.addItem(withTitle: "Recent Changes", action: #selector(openRecentChangesFromMenu), keyEquivalent: "")
+        helpMenu.addItem(withTitle: "Version History", action: #selector(openVersionHistoryFromMenu), keyEquivalent: "")
+        helpMenu.addItem(withTitle: "Tips & Tricks", action: #selector(openTipsFromMenu), keyEquivalent: "")
+        helpMenu.addItem(NSMenuItem.separator())
+        helpMenu.addItem(withTitle: "About Telegram Uploader", action: #selector(showAbout), keyEquivalent: "")
+        helpMenuItem.submenu = helpMenu
 
         NSApp.mainMenu = mainMenu
     }
@@ -591,15 +608,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         NSWorkspace.shared.open(liveDataDirectory ?? backend.dataDirectory)
     }
 
+    @objc private func openSettingsFromMenu() {
+        showMainWindow()
+        webView.evaluateJavaScript("if (typeof switchTab === 'function') switchTab('settings');", completionHandler: nil)
+    }
+
+    @objc private func openUserGuideFromMenu() {
+        showMainWindow()
+        webView.evaluateJavaScript("if (typeof openUserGuideModal === 'function') openUserGuideModal();", completionHandler: nil)
+    }
+
+    @objc private func openRecentChangesFromMenu() {
+        showMainWindow()
+        webView.evaluateJavaScript("if (typeof openAboutModal === 'function') openAboutModal('recent');", completionHandler: nil)
+    }
+
+    @objc private func openVersionHistoryFromMenu() {
+        showMainWindow()
+        webView.evaluateJavaScript("if (typeof openAboutModal === 'function') openAboutModal('history');", completionHandler: nil)
+    }
+
+    @objc private func openTipsFromMenu() {
+        showMainWindow()
+        webView.evaluateJavaScript("if (typeof openAboutModal === 'function') openAboutModal('tips');", completionHandler: nil)
+    }
+
     @objc private func showAbout() {
         let info = Bundle.main.infoDictionary
-        let version = info?["CFBundleShortVersionString"] as? String ?? "1.5.0"
-        let build = info?["CFBundleVersion"] as? String ?? "5"
+        let version = info?["CFBundleShortVersionString"] as? String ?? "1.7.3"
+        let build = info?["CFBundleVersion"] as? String ?? "10"
         let alert = NSAlert()
         alert.messageText = "Telegram Media Uploader"
-        alert.informativeText = "Version \(version) (Build \(build))\nStandalone Native macOS Desktop App (Apple Silicon & Intel)\n\nChunked Resumable MTProto Engine with 2–4 parallel TCP sockets per file, full finished-file Queue history, pinned active upload, instant streamable faststart remuxing, Free-Telegram 1900 MB file splitting, and in-group duplicate checking."
+        alert.informativeText =
+            "Version \(version) (Build \(build))\n" +
+            "Developed by Amol Vasant Bharambe (@amolvbharambe)\n" +
+            "Standalone Native macOS Desktop App (Apple Silicon & Intel)\n\n" +
+            "Recent Changes:\n" +
+            "• In-app End-User Guide (Help → End-User Guide… & top-bar 📖 Guide)\n" +
+            "• macOS Keychain secret storage for Bot Token & custom API Hash\n" +
+            "• Fixed strict-order deadlock at 100% + HELD (ORDER) badge & Skip Hold\n" +
+            "• Global FloodWait cooldown, adaptive RPC pacing & inline live-socket retry"
         alert.alertStyle = .informational
-        alert.runModal()
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Open Version & Tips")
+        if alert.runModal() == .alertSecondButtonReturn {
+            openVersionHistoryFromMenu()
+        }
     }
 
     @objc private func clearCacheFromMenu() {

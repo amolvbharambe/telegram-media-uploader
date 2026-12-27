@@ -14,6 +14,7 @@ let queueStatusFilter = "all";
 let queueViewMode = localStorage.getItem("tg_queue_view_mode") || "cards";
 let activeDockVisible = localStorage.getItem("tg_active_dock_visible") !== "false";
 let lastDestinationSaved = "";
+let heldTaskIds = new Set();
 
 // Initialization
 function initApp() {
@@ -91,11 +92,19 @@ function renderActiveUploadDock() {
   dock.style.display = "flex";
   dock.innerHTML = uploading.map(t => {
     const pct = t.file_size > 0 ? Math.min(100, Math.round((t.bytes_uploaded / t.file_size) * 100)) : 0;
+    const isHeld = Boolean(t.held_for_order) || heldTaskIds.has(Number(t.id));
+    const metaLabel = isHeld
+      ? `${pct}% • ⏳ Held (Order)`
+      : `${pct}% • ${formatBytes(t.bytes_uploaded)}/${formatBytes(t.file_size)}`;
+    const skipBtn = isHeld
+      ? `<button type="button" class="btn btn-secondary btn-sm" style="padding:2px 7px;font-size:0.7rem;" onclick="skipOrderHold(${t.id})" title="Deliver now without waiting for earlier retrying file(s)">⏭ Skip</button>`
+      : "";
     return `
       <div class="active-dock-row" id="dock-row-${t.id}">
         <div class="active-dock-top">
-          <span class="active-dock-name">📌 ${escapeHtml(t.file_name)}</span>
-          <span id="dock-meta-${t.id}" style="font-size:0.72rem;color:var(--text-secondary);white-space:nowrap;">${pct}% • ${formatBytes(t.bytes_uploaded)}/${formatBytes(t.file_size)}</span>
+          <span class="active-dock-name">${isHeld ? "⏳" : "📌"} ${escapeHtml(t.file_name)}</span>
+          <span id="dock-meta-${t.id}" style="font-size:0.72rem;color:var(--text-secondary);white-space:nowrap;">${metaLabel}</span>
+          ${skipBtn}
           <button type="button" class="btn btn-secondary btn-sm" style="padding:2px 7px;font-size:0.7rem;" onclick="pauseTask(${t.id})">⏸ Pause</button>
           <button type="button" class="btn btn-danger btn-sm" style="padding:2px 7px;font-size:0.7rem;" onclick="deleteTask(${t.id})">✕</button>
         </div>
@@ -184,6 +193,41 @@ function openHelp(topicKey) {
 
 function closeHelp() {
   const modal = document.getElementById("help-modal");
+  if (modal) modal.style.display = "none";
+}
+
+function openAboutModal(section = null) {
+  const modal = document.getElementById("about-modal");
+  if (!modal) {
+    switchTab("settings");
+    return;
+  }
+  modal.style.display = "flex";
+  if (section === "history") {
+    const det = document.getElementById("about-modal-history");
+    if (det) {
+      det.open = true;
+      det.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  } else if (section === "recent") {
+    document.getElementById("about-modal-recent")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  } else if (section === "tips") {
+    document.getElementById("about-modal-tips")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+}
+
+function closeAboutModal() {
+  const modal = document.getElementById("about-modal");
+  if (modal) modal.style.display = "none";
+}
+
+function openUserGuideModal() {
+  const modal = document.getElementById("user-guide-modal");
+  if (modal) modal.style.display = "flex";
+}
+
+function closeUserGuideModal() {
+  const modal = document.getElementById("user-guide-modal");
   if (modal) modal.style.display = "none";
 }
 
@@ -992,17 +1036,32 @@ async function checkStatus() {
       const sockLabel = sockCount > 1 ? `${sockCount}x sockets` : "1x socket";
       const fileLabel = fileCount > 1 ? ` • ${fileCount} files` : "";
       const qosLabel = qosMbps > 0 ? ` • QoS ${qosMbps} MB/s` : "";
-      const verLabel = data.app_version ? `v${data.app_version}${data.app_build ? ` (Build ${data.app_build})` : ""}` : "v1.7.1 (Build 8)";
+      const verLabel = data.app_version ? `v${data.app_version}${data.app_build ? ` (Build ${data.app_build})` : ""}` : "v1.7.3 (Build 10)";
       engineSubEl.innerText = `${sockLabel}${fileLabel}${qosLabel} • ${verLabel}`;
     }
+    if (Array.isArray(data.held_task_ids)) {
+      heldTaskIds = new Set(data.held_task_ids.map(x => Number(x)));
+    }
+    const headerAbout = document.getElementById("header-btn-about");
+    if (headerAbout && data.app_version) {
+      headerAbout.innerText = `ℹ️ About v${data.app_version}`;
+    }
     const aboutVer = document.getElementById("about-version-line");
-    if (aboutVer && data.app_version) {
-      aboutVer.innerText = `Version v${data.app_version}${data.app_build ? ` (Build ${data.app_build})` : ""}`;
+    const aboutModalVer = document.getElementById("about-modal-version");
+    const guideModalVer = document.getElementById("guide-modal-version");
+    if (data.app_version) {
+      const fullVer = `Version v${data.app_version}${data.app_build ? ` (Build ${data.app_build})` : ""}`;
+      if (aboutVer) aboutVer.innerText = fullVer;
+      if (aboutModalVer) aboutModalVer.innerText = fullVer;
+      if (guideModalVer) guideModalVer.innerText = fullVer;
     }
     const aboutCreator = document.getElementById("about-creator-line");
-    if (aboutCreator && data.creator && data.creator.display_name) {
+    const aboutModalCreator = document.getElementById("about-modal-creator");
+    if (data.creator && data.creator.display_name) {
       const h = data.creator.handle ? ` (@${data.creator.handle})` : "";
-      aboutCreator.innerText = `Developed by ${data.creator.display_name}${h}`;
+      const cText = `Developed by ${data.creator.display_name}${h}`;
+      if (aboutCreator) aboutCreator.innerText = cText;
+      if (aboutModalCreator) aboutModalCreator.innerText = cText;
     }
     updateAuthUI(data.auth);
     updateStatsUI(data.stats);
@@ -1454,6 +1513,9 @@ async function fetchTasks() {
     const res = await fetch("/api/tasks");
     const data = await res.json();
     currentTasks = data.tasks || [];
+    if (Array.isArray(data.held_task_ids)) {
+      heldTaskIds = new Set(data.held_task_ids.map(x => Number(x)));
+    }
     if (typeof data.queue_paused === "boolean") {
       isQueuePaused = data.queue_paused;
     }
@@ -1677,11 +1739,13 @@ function renderTasks() {
 
 function createTaskRowHtml(t) {
   const isUploading = t.status === "uploading";
+  const isHeld = isUploading && (Boolean(t.held_for_order) || heldTaskIds.has(Number(t.id)));
   const ds = _taskLocalDateStr(t) || "-";
   const msgStr = t.message_id ? `#${t.message_id}` : "-";
-  const statusText = isUploading ? "📌 UPLOADING" : t.status.toUpperCase();
-  const skipBtn = t.status === "retrying"
-    ? `<button class="btn btn-secondary btn-sm" style="padding:2px 6px;font-size:0.7rem;" onclick="skipOrderHold(${t.id})">⏭ Skip</button>`
+  const badgeClass = isHeld ? "retrying" : t.status;
+  const statusText = isHeld ? "⏳ HELD (ORDER)" : (isUploading ? "📌 UPLOADING" : t.status.toUpperCase());
+  const skipBtn = (t.status === "retrying" || isHeld) && !t.skip_order_hold
+    ? `<button class="btn btn-secondary btn-sm" style="padding:2px 6px;font-size:0.7rem;" onclick="skipOrderHold(${t.id})" title="${isHeld ? 'Deliver right now without waiting for earlier file(s)' : 'Let later files deliver without waiting'}">⏭ Skip</button>`
     : "";
   const cancelBtn = (t.status !== "completed" && t.status !== "cancelled")
     ? `<button class="btn btn-danger btn-sm" style="padding:2px 6px;font-size:0.7rem;" onclick="deleteTask(${t.id})">✕</button>`
@@ -1696,7 +1760,7 @@ function createTaskRowHtml(t) {
       <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(t.file_name)}">${escapeHtml(t.file_name)}</td>
       <td style="max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(t.chat_title || t.target_chat)}</td>
       <td style="white-space:nowrap;">${formatBytes(t.file_size)}</td>
-      <td><span class="task-badge ${t.status}">${statusText}</span></td>
+      <td><span class="task-badge ${badgeClass}">${statusText}</span></td>
       <td style="white-space:nowrap;">${ds}</td>
       <td style="white-space:nowrap;">${msgStr}</td>
       <td style="white-space:nowrap;display:flex;gap:3px;">${resumeBtn}${skipBtn}${cancelBtn}</td>
@@ -1706,12 +1770,13 @@ function createTaskRowHtml(t) {
 function createTaskCardHtml(t) {
   const percent = t.file_size > 0 ? Math.min(100, Math.round((t.bytes_uploaded / t.file_size) * 100)) : 0;
   const isUploading = t.status === "uploading";
-  const isPulse = isUploading ? "pulse" : "";
+  const isHeld = isUploading && (Boolean(t.held_for_order) || heldTaskIds.has(Number(t.id)));
+  const isPulse = (isUploading && !isHeld) ? "pulse" : "";
   const icon = getFileIcon(t.file_name, t.media_type);
 
   // Status text & badge
-  let badgeClass = t.status;
-  let statusText = isUploading ? "📌 UPLOADING NOW" : t.status.toUpperCase();
+  let badgeClass = isHeld ? "retrying" : t.status;
+  let statusText = isHeld ? "⏳ HELD (ORDER)" : (isUploading ? "📌 UPLOADING NOW" : t.status.toUpperCase());
   if (t.status === "retrying") {
     statusText = "AUTO-RETRYING";
   }
@@ -1726,17 +1791,19 @@ function createTaskCardHtml(t) {
   }
   if (t.status === "retrying") {
     actionsHtml += `<button class="btn btn-secondary btn-sm" onclick="retryTask(${t.id})">🔁 Retry Now</button>`;
-    if (!t.skip_order_hold) {
-      actionsHtml += `<button class="btn btn-secondary btn-sm" onclick="skipOrderHold(${t.id})" title="Allow later queued files to deliver without waiting for this retrying file">⏭ Skip Hold</button>`;
-    }
+  }
+  if ((t.status === "retrying" || isHeld) && !t.skip_order_hold) {
+    actionsHtml += `<button class="btn btn-secondary btn-sm" onclick="skipOrderHold(${t.id})" title="Allow delivery without waiting on strict order">⏭ Skip Hold</button>`;
   }
   if (t.status !== "completed" && t.status !== "cancelled") {
     actionsHtml += `<button class="btn btn-danger btn-sm" onclick="deleteTask(${t.id})">✕ Cancel</button>`;
   }
 
-  // Auto-resume notice if retrying
+  // Auto-resume / order-hold notice
   let noticeHtml = "";
-  if (t.status === "retrying" && t.error_message) {
+  if (isHeld) {
+    noticeHtml = `<div class="auto-resume-notice">⏳ 100% uploaded — waiting for earlier retrying file(s) so Telegram keeps exact order. Click ⏭ Skip Hold to deliver now.</div>`;
+  } else if (t.status === "retrying" && t.error_message) {
     noticeHtml = `<div class="auto-resume-notice">⚡ Auto-resume: ${escapeHtml(t.error_message)}</div>`;
   } else if (t.status === "paused") {
     noticeHtml = `<div style="font-size: 0.75rem; color: var(--accent-purple); margin-top: 0.4rem;">⏸ Paused — ${t.completed_parts}/${t.total_parts} chunks saved for later resume</div>`;
@@ -1836,6 +1903,11 @@ function handleWsEvent(msg) {
     isQueuePaused = Boolean(d.queue_paused);
     fetchTasks();
     checkStatus();
+  } else if (type === "task_gate_wait") {
+    const tid = Number(d.task_id);
+    if (d.waiting) heldTaskIds.add(tid);
+    else heldTaskIds.delete(tid);
+    renderTasks();
   } else if (type === "task_started" || type === "task_queued" || type === "task_completed" || type === "task_retrying" || type === "task_failed" || type === "task_paused" || type === "task_resumed" || type === "task_cancelled" || type === "queue_cancelled_queued" || type === "task_order_skipped") {
     fetchTasks();
     checkStatus();
@@ -1843,7 +1915,12 @@ function handleWsEvent(msg) {
       showToast(`Delivered to Telegram!`, "success");
       loadCacheStats();
     } else if (type === "task_retrying") {
-      showToast(`Upload interrupted. Auto-resuming in ${d.retry_in || 'a few'}s...`, "warning");
+      const errTxt = String(d.error || "");
+      if (errTxt.toLowerCase().includes("rate limit") || errTxt.toLowerCase().includes("floodwait")) {
+        showToast(`⏳ ${errTxt}`, "warning");
+      } else {
+        showToast(`Auto-resuming in ${d.retry_in || 'a few'}s...`, "warning");
+      }
     }
   }
 }

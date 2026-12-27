@@ -12,8 +12,8 @@ android {
         applicationId = "com.telegram.uploader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 18
-        versionName = "1.12.1"
+        versionCode = 19
+        versionName = "1.12.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -28,6 +28,14 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+        }
+        // Non-debuggable personal sideload build signed with local debug keystore for seamless in-place upgrades
+        create("personal") {
+            initWith(getByName("release"))
+            isDebuggable = false
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
         }
     }
 

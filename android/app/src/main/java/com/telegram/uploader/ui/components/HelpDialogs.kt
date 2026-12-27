@@ -54,12 +54,12 @@ object HelpCatalog {
             "What: Live upload stats plus Pause All, Resume All, Retry/Clear Failed, Cancel Queued, and Session Reports.\n\n" +
             "How: Pause All halts uploads immediately and saves your queue for later. Cancel Queued cancels waiting/retrying items only (never deletes delivered Telegram messages or gallery originals). Session Reports generates shareable .txt/.csv/.json logs."
         "qos" -> "Live QoS Speed Limit" to
-            "What: Caps upload bandwidth mid-upload (1, 2, 5, 10 MB/s, or ∞ Max).\n\n" +
+            "What: Caps upload bandwidth mid-upload (∞ Max, 1, 2, 5, 10 MB/s, or any Custom MB/s value such as 0.5, 3, or 15).\n\n" +
             "Why: Prevents uploads from slowing down video calls, streaming, or browsing.\n\n" +
-            "How: Tap a chip anytime — applies immediately to the active upload without restarting."
-        "queue_filters" -> "Search, Date & Status Filters" to
-            "What: Quickly locate older uploads by file name, group, caption, #message ID, Date (Today, Yesterday, 7 Days, Calendar), or Status.\n\n" +
-            "Tip: Active/uploading items remain easy to spot while you browse past history."
+            "How: Tap a preset chip or Custom → type MB/s → Apply. Changes apply live without restarting."
+        "queue_filters" -> "Search, Group, Compact View & Date Filters" to
+            "What: Quickly locate older uploads by filename, group dropdown, caption, #message ID, Date (Today, Yesterday, 7 Days, Calendar), Status, and switch between Cards and Compact View.\n\n" +
+            "Always Active chip: Keeps currently uploading/queued/retrying items visible even when browsing older dates."
         "bot_auth" -> "Telegram Bot Authentication" to
             "What: Connects the app to your own private Telegram Bot created with @BotFather.\n\n" +
             "Why: Lets you upload directly to any group or channel where your bot is added as a member/admin.\n\n" +
@@ -180,9 +180,10 @@ fun UserGuideDialog(
                     body = "• Top pinned bar & optional active mini-bar keep progress visible across all tabs.\n" +
                         "• Pause / Resume individual items or Pause All / Resume All anytime.\n" +
                         "• Cancel Queued removes waiting/retrying items safely without deleting delivered Telegram files.\n" +
-                        "• QoS chips (∞ Max, 1, 2, 5, 10 MB/s) throttle upload speed live.\n" +
+                        "• QoS chips (∞ Max, 1, 2, 5, 10 MB/s, or Custom MB/s) throttle upload speed live.\n" +
                         "• Strict Delivery Order holds later files when an earlier file retries; tap ⏭ Skip to release.\n" +
-                        "• Search by name/group/#msg ID, filter by Date (Today, Yesterday, 7 Days, Calendar) or Status, and export/share Session Reports (.txt, .csv, .json)."
+                        "• Filter by Group dropdown, Search by name/caption/#msg ID, Date (Today, Yesterday, 7 Days, Calendar, 📌 Always Active), Status, switch Cards ↔ Compact view, and export/share Session Reports (.txt, .csv, .json).\n" +
+                        "• Duplicate Scanner can delete extra copies for indexed #msg IDs when your bot has Admin Delete permission."
                 )
                 HorizontalDivider(color = TelegramBorder, thickness = 1.dp)
                 GuideSection(

@@ -2,10 +2,10 @@
 ; PrivilegesRequired=lowest installs per-user into %LOCALAPPDATA%\Programs so future updates never hit admin Permission Denied.
 
 #ifndef AppVersion
-  #define AppVersion "1.7.1"
+  #define AppVersion "1.7.3"
 #endif
 #ifndef AppBuild
-  #define AppBuild "8"
+  #define AppBuild "10"
 #endif
 #ifndef SourceDir
   #define SourceDir "dist\TelegramUploader"

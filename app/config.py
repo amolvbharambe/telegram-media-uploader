@@ -1,7 +1,10 @@
 import os
+import sys
 import json
+import base64
+import subprocess
 from pathlib import Path
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 _env_data_dir = os.getenv("TELEGRAM_UPLOADER_DATA_DIR")
@@ -17,6 +20,83 @@ for directory in [DATA_DIR, DB_DIR, UPLOADS_DIR, THUMBS_DIR, SESSIONS_DIR]:
 
 DEFAULT_API_ID = 2040
 DEFAULT_API_HASH = "b18441a1ff607e10a989891a5462e627"
+
+KEYCHAIN_SERVICE = "com.telegram.uploader.mac"
+KEYCHAIN_MARKER = "__keychain__"
+_KEYCHAIN_B64_PREFIX = "b64:"
+_SENSITIVE_CONFIG_KEYS = ("bot_token", "api_hash")
+
+
+def _keychain_enabled() -> bool:
+    if sys.platform != "darwin":
+        return False
+    if os.getenv("TELEGRAM_UPLOADER_DISABLE_KEYCHAIN") == "1":
+        return False
+    if "unittest" in sys.modules:
+        return False
+    return os.path.exists("/usr/bin/security")
+
+
+def _keychain_get(account: str) -> Optional[str]:
+    if not _keychain_enabled():
+        return None
+    try:
+        res = subprocess.run(
+            ["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode != 0:
+            return None
+        raw = res.stdout.strip()
+        if raw.startswith(_KEYCHAIN_B64_PREFIX):
+            return base64.b64decode(raw[len(_KEYCHAIN_B64_PREFIX):]).decode("utf-8")
+        return raw
+    except Exception:
+        return None
+
+
+def _keychain_set(account: str, secret_value: str) -> bool:
+    if not _keychain_enabled() or not secret_value:
+        return False
+    try:
+        encoded = _KEYCHAIN_B64_PREFIX + base64.b64encode(secret_value.encode("utf-8")).decode("ascii")
+        # Pass via stdin (`security -i`) so secrets NEVER appear on process argv / shell history
+        cmd = f'add-generic-password -U -s "{KEYCHAIN_SERVICE}" -a "{account}" -w "{encoded}"\n'
+        res = subprocess.run(
+            ["/usr/bin/security", "-i"],
+            input=cmd,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _keychain_delete(account: str) -> None:
+    if not _keychain_enabled():
+        return
+    try:
+        subprocess.run(
+            ["/usr/bin/security", "delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except Exception:
+        pass
+
+
+def _write_config_secure(data: Dict[str, Any]) -> None:
+    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    try:
+        os.chmod(CONFIG_FILE, 0o600)
+    except OSError:
+        pass
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "api_id": DEFAULT_API_ID,
@@ -49,14 +129,40 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 
 def load_config() -> Dict[str, Any]:
     cfg = DEFAULT_CONFIG.copy()
+    raw_disk: Dict[str, Any] = {}
     if CONFIG_FILE.exists():
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 saved = json.load(f)
-                cfg.update(saved)
+                if isinstance(saved, dict):
+                    raw_disk = dict(saved)
+                    cfg.update(saved)
         except Exception as e:
             print(f"Warning: Failed to load config from {CONFIG_FILE}: {e}")
-    
+
+    # Load or transparently migrate sensitive keys via macOS Keychain (never logs secrets)
+    if _keychain_enabled():
+        migrated_disk = False
+        for key in _SENSITIVE_CONFIG_KEYS:
+            val = raw_disk.get(key)
+            if val == KEYCHAIN_MARKER:
+                secret = _keychain_get(key)
+                if secret is not None:
+                    cfg[key] = secret
+                else:
+                    cfg[key] = DEFAULT_API_HASH if key == "api_hash" else None
+            elif isinstance(val, str) and val.strip():
+                if key == "api_hash" and val == DEFAULT_API_HASH:
+                    continue
+                if _keychain_set(key, val):
+                    raw_disk[key] = KEYCHAIN_MARKER
+                    migrated_disk = True
+        if migrated_disk:
+            try:
+                _write_config_secure(raw_disk)
+            except Exception:
+                pass
+
     # Environment variables override config file if present
     env_api_id = os.getenv("TELEGRAM_API_ID")
     if env_api_id:
@@ -76,8 +182,19 @@ def load_config() -> Dict[str, Any]:
 def save_config(new_config: Dict[str, Any]) -> Dict[str, Any]:
     cfg = load_config()
     cfg.update(new_config)
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2)
+    disk_cfg = dict(cfg)
+    if _keychain_enabled():
+        for key in _SENSITIVE_CONFIG_KEYS:
+            val = disk_cfg.get(key)
+            if not val:
+                if key in new_config:
+                    _keychain_delete(key)
+                continue
+            if key == "api_hash" and val == DEFAULT_API_HASH:
+                continue
+            if isinstance(val, str) and val != KEYCHAIN_MARKER and _keychain_set(key, val):
+                disk_cfg[key] = KEYCHAIN_MARKER
+    _write_config_secure(disk_cfg)
     return cfg
 
 DB_PATH = DB_DIR / "uploader.db"

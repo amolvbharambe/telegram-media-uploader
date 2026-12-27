@@ -271,6 +271,37 @@ class TelegramApiClient private constructor() {
         }
     }
 
+    suspend fun deleteMessage(botToken: String, chatId: String, messageId: Long): Result<Boolean> = withContext(Dispatchers.IO) {
+        val token = normalizeToken(botToken)
+        val cleanChat = chatId.trim()
+        if (token.isEmpty() || cleanChat.isEmpty() || messageId <= 0L) {
+            return@withContext Result.failure(IOException("Bot token, chat ID, and valid message ID are required"))
+        }
+        try {
+            val payload = JSONObject()
+                .put("chat_id", cleanChat)
+                .put("message_id", messageId)
+                .toString()
+            val req = Request.Builder()
+                .url("$BASE_URL$token/deleteMessage")
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            fastHttpClient.newCall(req).execute().use { response ->
+                val body = response.body?.string() ?: "{}"
+                val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+                if (response.isSuccessful && json.optBoolean("ok", false)) {
+                    Result.success(true)
+                } else {
+                    val desc = json.optString("description", "HTTP ${response.code}")
+                    Result.failure(IOException(desc))
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "deleteMessage failed for chat=$cleanChat msg=$messageId", e)
+            Result.failure(formatError(e))
+        }
+    }
+
     suspend fun getRecentDialogs(
         botToken: String,
         fallbackChatIds: List<String> = emptyList(),

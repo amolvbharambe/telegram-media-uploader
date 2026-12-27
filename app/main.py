@@ -358,8 +358,9 @@ async def get_status():
         "auth": auth_status,
         "stats": stats,
         "queue_paused": queue_manager.is_queue_paused,
-        "app_version": "1.7.1",
-        "app_build": 8,
+        "app_version": "1.7.3",
+        "app_build": 10,
+        "held_task_ids": sorted(queue_manager.get_held_task_ids()),
         "creator": _load_creator_profile(),
         "config": {
             "api_id": bool(cfg.get("api_id")),
@@ -1493,9 +1494,13 @@ async def upload_local_path(req: LocalFileUploadRequest):
 @app.get("/api/tasks")
 async def list_tasks(status: Optional[str] = None, limit: Optional[int] = None, offset: int = 0):
     tasks = await db.list_tasks(status=status, limit=limit, offset=offset)
+    held_ids = queue_manager.get_held_task_ids()
+    for t in tasks:
+        t["held_for_order"] = (t.get("id") in held_ids)
     return {
         "tasks": tasks,
         "total_count": len(tasks),
+        "held_task_ids": sorted(held_ids),
         "queue_paused": queue_manager.is_queue_paused,
     }
 
