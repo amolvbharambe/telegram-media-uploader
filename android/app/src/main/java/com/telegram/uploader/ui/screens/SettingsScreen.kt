@@ -20,6 +20,7 @@ import androidx.compose.ui.unit.sp
 import com.telegram.uploader.data.db.AppDatabaseHelper
 import com.telegram.uploader.network.TelegramApiClient
 import com.telegram.uploader.ui.components.HelpQuestionButton
+import com.telegram.uploader.ui.components.UserGuideDialog
 import com.telegram.uploader.ui.components.formatBytes
 import com.telegram.uploader.ui.theme.*
 import com.telegram.uploader.worker.DailyReminderReceiver
@@ -62,6 +63,7 @@ fun SettingsScreen() {
     var reminderHour by remember { mutableStateOf(dbHelper.getSetting("reminder_hour", "21").toIntOrNull() ?: 21) }
     var reminderMinute by remember { mutableStateOf(dbHelper.getSetting("reminder_minute", "0").toIntOrNull() ?: 0) }
     var showVersionHistory by remember { mutableStateOf(false) }
+    var showUserGuide by remember { mutableStateOf(false) }
     var cacheBytes by remember { mutableStateOf(calculateDirSize(context.cacheDir) + (context.externalCacheDir?.let { calculateDirSize(it) } ?: 0L)) }
 
     LazyColumn(
@@ -79,12 +81,16 @@ fun SettingsScreen() {
                 border = androidx.compose.foundation.BorderStroke(1.dp, TelegramBorder)
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        text = "Telegram Bot Authentication",
-                        color = TextPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "Telegram Bot Authentication",
+                            color = TextPrimary,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        HelpQuestionButton("bot_auth")
+                    }
                     Text(
                         text = "Connect with your Bot Token from @BotFather to enable direct uploads.",
                         color = TextSecondary,
@@ -205,12 +211,16 @@ fun SettingsScreen() {
                 border = androidx.compose.foundation.BorderStroke(1.dp, TelegramBorder)
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        text = "☁️ Private Telegram Cloud Sync (No Wi-Fi Needed)",
-                        color = TextPrimary,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "☁️ Private Telegram Cloud Sync (No Wi-Fi Needed)",
+                            color = TextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        HelpQuestionButton("cloud_sync")
+                    }
                     Text(
                         text = "Sync groups and completed files between Mac & Android from anywhere using 1 private Telegram channel/group where your bot is Admin (Post, Edit & Pin permissions).",
                         color = TextSecondary,
@@ -298,12 +308,16 @@ fun SettingsScreen() {
                 border = androidx.compose.foundation.BorderStroke(1.dp, TelegramBorder)
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        text = "🖥 Sync Groups & History from Mac App",
-                        color = TextPrimary,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "🖥 Sync Groups & History from Mac App",
+                            color = TextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        HelpQuestionButton("mac_sync")
+                    }
                     Text(
                         text = "Telegram's Bot API drops older groups after 24 hours. Leave blank to auto-discover your Mac on the same Wi-Fi, or enter your Mac Uploader URL (Wi-Fi/Tailscale IP:8080).",
                         color = TextSecondary,
@@ -395,12 +409,16 @@ fun SettingsScreen() {
                 border = androidx.compose.foundation.BorderStroke(1.dp, TelegramBorder)
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        text = "💾 Storage & App Cache",
-                        color = TextPrimary,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "💾 Storage & App Cache",
+                            color = TextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        HelpQuestionButton("cache")
+                    }
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = "Temporary Cache Size: ${formatBytes(cacheBytes)}",
@@ -422,12 +440,15 @@ fun SettingsScreen() {
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                            Text(
-                                text = "Include filename in Telegram caption",
-                                color = TextPrimary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "Include filename in Telegram caption",
+                                    color = TextPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                HelpQuestionButton("filename_caption")
+                            }
                             Text(
                                 text = "Shows file names on inline videos & photos inside Telegram.",
                                 color = TextMuted,
@@ -454,12 +475,15 @@ fun SettingsScreen() {
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                            Text(
-                                text = "Strict Telegram delivery order",
-                                color = TextPrimary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "Strict Telegram delivery order",
+                                    color = TextPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                HelpQuestionButton("strict_order")
+                            }
                             Text(
                                 text = "Holds later uploads if an earlier file retries, unless Skip is tapped.",
                                 color = TextMuted,
@@ -657,13 +681,21 @@ fun SettingsScreen() {
                         color = TextSecondary,
                         fontSize = 12.sp
                     )
+                    Button(
+                        onClick = { showUserGuide = true },
+                        colors = ButtonDefaults.buttonColors(containerColor = TelegramBlue),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("📖 Open End-User Guide ($appVersionLabel)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
                     HorizontalDivider(color = TelegramBorder, thickness = 1.dp)
-                    Text("✨ Recent Changes (v1.12.0 Build 17)", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text("✨ Recent Changes (v1.12.1 Build 18)", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     Text(
-                        text = "• Always-in-sight live uploading mini-bar across all tabs.\n" +
-                               "• AMOLED True Black (#000000), Dark, Light & System themes.\n" +
-                               "• Custom-time daily summary reminder + ? Help buttons.\n" +
-                               "• Filename in caption, Cancel Queued, live QoS, strict order + Skip Hold, date/search filters & session reports.",
+                        text = "• Encrypted Bot Token storage via Android Keystore (AES-256-GCM) with seamless auto-migration.\n" +
+                               "• Disabled cloud/ADB app backups (allowBackup=false) to protect credentials.\n" +
+                               "• Added in-app End-User Guide (install, upgrade, uninstall, BotFather setup, features & FAQ).\n" +
+                               "• Added plain-English ? Help buttons across Upload, Queue & Settings.",
                         color = TextSecondary,
                         fontSize = 12.sp,
                         lineHeight = 18.sp
@@ -682,7 +714,8 @@ fun SettingsScreen() {
                     }
                     if (showVersionHistory) {
                         Text(
-                            text = "• v1.12.0 (Build 17): Themes, reminders, active mini-bar, ? help, QoS, reports, strict order, search/date filters, filename captions.\n" +
+                            text = "• v1.12.1 (Build 18): Android Keystore AES-256-GCM bot token encryption, allowBackup=false, in-app End-User Guide & full ? Help coverage.\n" +
+                                   "• v1.12.0 (Build 17): Themes, reminders, active mini-bar, ? help, QoS, reports, strict order, search/date filters, filename captions.\n" +
                                    "• v1.11.0 (Build 16): Upload sequence sort chips.\n" +
                                    "• v1.10.1 (Build 15): Active upload pinned at top of Queue + live version display.\n" +
                                    "• v1.10.0 (Build 14): Auto-clear temp cache + pinnable top stats.\n" +
@@ -695,6 +728,13 @@ fun SettingsScreen() {
                 }
             }
         }
+    }
+
+    if (showUserGuide) {
+        UserGuideDialog(
+            versionLabel = appVersionLabel,
+            onDismiss = { showUserGuide = false }
+        )
     }
 }
 

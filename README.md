@@ -2,6 +2,7 @@
 
 A robust, high-performance application built to upload media (photos, streamable videos, audio files, documents, and large archives up to 2GB+) to Telegram chats, groups, and channels with **stateful chunk recovery** and **automatic auto-resume** upon failure or network interruption.
 
+[![Android End-User Guide](https://img.shields.io/badge/Android_Guide-Setup_%26_FAQ-green?logo=android)](docs/Android_End_User_Guide.md)
 [![Official User Guide](https://img.shields.io/badge/PDF_Guide-Download_User_Guide-red?logo=adobeacrobatreader)](docs/Telegram_Uploader_Complete_User_Guide.pdf)
 [![macOS Standalone Guide](https://img.shields.io/badge/macOS_Guide-Standalone_PDF-blue?logo=apple)](docs/macOS_Standalone_User_Guide.pdf)
 [![macOS Apple Silicon](https://img.shields.io/badge/macOS-Apple_Silicon_ZIP-000000?logo=apple)](https://github.com/amolvbharambe/telegram-media-uploader/releases/latest)
@@ -15,6 +16,7 @@ A robust, high-performance application built to upload media (photos, streamable
 
 Clean, step-by-step setup guides are available directly in this repository for setting up your own Telegram bot, groups, and standalone macOS/Android installs without exposing any personal data:
 
+- 📱 **[Android End-User Guide (Install, Setup, Features & FAQ)](docs/Android_End_User_Guide.md)**
 - 📄 **[Download Complete Setup & User Guide (PDF)](docs/Telegram_Uploader_Complete_User_Guide.pdf)**
 - 🍎 **[Download macOS Standalone & Restart Persistence Guide (PDF)](docs/macOS_Standalone_User_Guide.pdf)**
 
@@ -55,9 +57,10 @@ Inside the guides:
   - Searchable destination selector populated directly from your Telegram dialogs (Saved Messages, Groups, Channels, Direct chats) with permanent SQLite caching.
   - Real-time WebSocket streaming: animated progress bars, live transfer speed (MB/s), ETA countdown, and chunk completion counters.
   - Per-task controls: **Pause**, **Resume**, **Retry Now**, and **Cancel**.
-- **Native Android & Standalone macOS Apps**:
-  - **macOS Desktop App (`Telegram Uploader.app`):** Standalone native Swift/AppKit + WebKit app in `macos/` with dedicated **Apple Silicon (`arm64`)** and **Intel (`x86_64`)** builds (`./macos/build_macos_app.sh all`), Menu Bar status indicator, Dock progress badge, App Nap/sleep protection while uploading, `0.0.0.0:8080` Wi-Fi sync, and persistent storage in `~/Library/Application Support/TelegramUploader/data/` across restarts.
-  - **Android Mobile App (`telegram-uploader.apk`):** Material 3 Jetpack Compose application (`v1.9.0`, `versionCode 13`) with gallery selection, Free-Telegram `1900 MB` splitter export, high-res camera photo fallback, in-group duplicate checks, cache cleanup, and WorkManager background uploads.
+- **Native Android & Standalone Desktop Apps**:
+  - **macOS Desktop App (`Telegram Uploader.app`):** Standalone native Swift/AppKit + WebKit app in `macos/` (`v1.7.2`, `Build 9`) with dedicated **Apple Silicon (`arm64`)** and **Intel (`x86_64`)** builds (`./macos/build_macos_app.sh all`), Menu Bar status indicator, Settings/About/Help menus, Dock progress badge, App Nap/sleep protection while uploading, `0.0.0.0:8080` Wi-Fi sync, and persistent storage in `~/Library/Application Support/TelegramUploader/data/` across restarts.
+  - **Windows Desktop App (`x64`):** Standalone launcher + Inno Setup packaging in `windows/` (`v1.7.2`, `Build 9`) built via GitHub Actions (`.github/workflows/build-windows.yml`).
+  - **Android Mobile App (`TelegramUploader_v1.12.1_Build18.apk`):** Material 3 Jetpack Compose application (`v1.12.1`, `versionCode 18`) with Android Keystore AES-256-GCM bot token encryption, `allowBackup="false"`, in-app End-User Guide, plain-English `?` Help dialogs, gallery/file/Share Sheet uploads, Sort Order chips, Free-Telegram `1900 MB` splitter export, `48 MB` Bot API auto-splitting, QoS speed chips, Strict Delivery Order + Skip Hold, Session Reports, Search/Date/Status filters, AMOLED/Dark/Light/System themes, daily reminder, duplicate checks, cache cleanup, and WorkManager background uploads. *(Community APKs built by `build_all.sh` are debug-signed for sideloading; configure a release keystore in `android/app/build.gradle.kts` for store/production distribution.)*
 - **Cross-Device Sync (Private Telegram Cloud Sync + Local Wi-Fi)**:
   - **Private Telegram Cloud Sync (No Wi-Fi / Tailscale Needed):** Sync groups, hidden chats, migrations, and completed upload history anywhere via 1 private Telegram channel/group (`telegram_uploader_sync.json.gz` pinned message) — strictly secret-free (never stores bot tokens or sessions).
   - **Local Wi-Fi / Tailscale Sync:** Automatic Apple Bonjour (`_telegramuploader._tcp`) discovery and direct REST sync (`GET /api/mobile/sync`, `POST /api/dialogs/sync`).

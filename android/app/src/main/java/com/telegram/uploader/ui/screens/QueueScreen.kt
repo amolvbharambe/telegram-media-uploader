@@ -26,6 +26,7 @@ import androidx.work.*
 import com.telegram.uploader.data.db.AppDatabaseHelper
 import com.telegram.uploader.data.model.UploadTask
 import com.telegram.uploader.network.ProgressRequestBody
+import com.telegram.uploader.ui.components.HelpQuestionButton
 import com.telegram.uploader.ui.components.formatBytes
 import com.telegram.uploader.ui.theme.*
 import com.telegram.uploader.utils.FileSplitter
@@ -187,12 +188,21 @@ fun QueueScreen() {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "Upload Queue (${tasks.size} total • $completedCount done)",
-                        color = TextPrimary,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Upload Queue (${tasks.size} total • $completedCount done)",
+                            color = TextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        HelpQuestionButton("queue_controls")
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         OutlinedButton(
                             onClick = {
@@ -340,6 +350,7 @@ fun QueueScreen() {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("🚦 QoS:", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    HelpQuestionButton("qos")
                     listOf(0.0 to "∞ Max", 1.0 to "1 MB/s", 2.0 to "2 MB/s", 5.0 to "5 MB/s", 10.0 to "10 MB/s").forEach { (limit, label) ->
                         FilterChip(
                             selected = qosMbps == limit,
@@ -355,14 +366,21 @@ fun QueueScreen() {
                 }
 
                 // Search Bar + Date Chips + Status Chips
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    placeholder = { Text("🔍 Search filename, group, or #msg ID...", fontSize = 12.sp) },
-                    singleLine = true,
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(8.dp)
-                )
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("🔍 Search filename, group, or #msg ID...", fontSize = 12.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(8.dp)
+                    )
+                    HelpQuestionButton("queue_filters")
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()

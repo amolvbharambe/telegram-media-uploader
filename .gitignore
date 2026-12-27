@@ -5,8 +5,12 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# User Data & Storage (MUST REMAIN PRIVATE)
-data/
+# User Data & Storage (MUST REMAIN PRIVATE — anchored to repo root so Android Java package data/ stays tracked)
+/data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
 *.session
 *.session-journal
 test_session.session

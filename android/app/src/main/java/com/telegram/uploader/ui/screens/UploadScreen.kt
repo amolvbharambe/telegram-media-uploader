@@ -36,6 +36,7 @@ import com.telegram.uploader.data.db.AppDatabaseHelper
 import com.telegram.uploader.data.model.TelegramDialog
 import com.telegram.uploader.data.model.UploadTask
 import com.telegram.uploader.network.TelegramApiClient
+import com.telegram.uploader.ui.components.HelpQuestionButton
 import com.telegram.uploader.ui.components.SelectedMedia
 import com.telegram.uploader.ui.components.SelectedMediaRow
 import com.telegram.uploader.ui.components.formatBytes
@@ -320,12 +321,16 @@ fun UploadScreen(
                 border = androidx.compose.foundation.BorderStroke(1.dp, TelegramBorder)
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        text = "Select Media to Upload",
-                        color = TextPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "Select Media to Upload",
+                            color = TextPrimary,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        HelpQuestionButton("select_media")
+                    }
                     Text(
                         text = "Videos, Photos, Audio or Documents (lossless & streamable)",
                         color = TextSecondary,
@@ -436,12 +441,16 @@ fun UploadScreen(
                     .border(1.dp, TelegramBorder, RoundedCornerShape(10.dp))
                     .padding(horizontal = 12.dp, vertical = 8.dp)
             ) {
-                Text(
-                    text = "🔢 Upload Sequence (Sort Order)",
-                    color = TextSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "🔢 Upload Sequence (Sort Order)",
+                        color = TextSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    HelpQuestionButton("sort_order")
+                }
                 Spacer(modifier = Modifier.height(6.dp))
                 Row(
                     modifier = Modifier
@@ -489,12 +498,15 @@ fun UploadScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "Destination Chat / Group *",
-                            color = TextPrimary,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "Destination Chat / Group *",
+                                color = TextPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            HelpQuestionButton("destination_chat")
+                        }
                         TextButton(
                             onClick = { showDuplicateDialog = true },
                             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
@@ -672,6 +684,19 @@ fun UploadScreen(
                     Spacer(modifier = Modifier.height(12.dp))
 
                     // Send as Raw Document (Original Quality) toggle
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Upload Options",
+                            color = TextSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        HelpQuestionButton("upload_options")
+                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier

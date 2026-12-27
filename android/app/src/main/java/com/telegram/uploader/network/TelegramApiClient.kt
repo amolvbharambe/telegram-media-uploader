@@ -424,7 +424,7 @@ class TelegramApiClient private constructor() {
      * Checks Telegram Bot API sendPhoto limits:
      * - <= 10 MB file size
      * - Standard web format (JPEG, PNG, GIF, WEBP — not HEIC/HEIF/DNG/RAW)
-     * - width + height <= 10,000 px and aspect ratio <= 20:1 (OnePlus 50MP photos exceed 10,000 px!)
+     * - width + height <= 10,000 px and aspect ratio <= 20:1 (high-res 50MP+ photos can exceed 10,000 px!)
      * Returns true when the image must be sent via sendDocument instead to avoid PHOTO_INVALID_DIMENSIONS.
      */
     private fun shouldSendPhotoAsDocument(

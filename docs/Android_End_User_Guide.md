@@ -1,0 +1,144 @@
+# Telegram Media Uploader for Android — End-User Guide
+
+**App Version:** `v1.12.1` (`Build 18`)  
+**Requirements:** Android 8.0+ (`minSdk 26`, tested target Android 15 / `targetSdk 35`)  
+**Privacy:** 100% private & self-hosted — zero telemetry, zero ads, zero third-party cloud tracking.
+
+> **Important:** You connect the app to **your own** private Telegram Bot created with `@BotFather`. Your bot token stays on your phone, encrypted with the **Android Keystore (AES-256-GCM)**, and is never uploaded anywhere else.
+
+---
+
+## 1. Install, Upgrade & Uninstall
+
+### Installing the APK (First Time)
+1. Download `TelegramUploader_v1.12.1_Build18.apk` from the official release page (or from a trusted copy).
+2. Tap the downloaded `.apk` file on your Android phone.
+3. If Android asks, enable **Install unknown apps** for your browser or file manager, then tap **Install**.
+4. **Play Protect notice:** Community/sideloaded builds are signed with a developer key rather than distributed on Google Play, so Android Play Protect may show an *"Unknown developer"* or *"More details → Install anyway"* prompt. Only install APKs from sources you trust.
+5. Open **Telegram Uploader** and tap **Allow** when asked for **Notifications** permission (used for live upload progress bars and optional daily summary reminders).
+
+### Upgrading to a Newer Version
+- Download the newer `TelegramUploader_vX.Y.Z_BuildN.apk` and tap it to install directly **over** the existing app.
+- When both APKs use the same signing key, your saved Bot Token, groups, settings, and queue history are kept automatically.
+- **Upgrade note (Debug vs. Release key):** Earlier community test builds use Android's debug signing key (`assembleDebug`). If a future release switches to a separate release keystore, Android will ask you to **uninstall the old app first** before installing the new one (and reconnect your Bot Token once).
+
+### Uninstalling
+- Long-press the **Telegram Uploader** icon → **App info** → **Uninstall**.
+- Uninstalling deletes the local app, encrypted Bot Token, local upload queue, session reports, and temporary cache.
+- **Never affected:** Photos/videos in your phone gallery and files already delivered to Telegram remain completely untouched.
+
+---
+
+## 2. First-Time Configuration (2 Minutes)
+
+### Step A: Create Your Own Telegram Bot
+1. Open **Telegram** and search for **`@BotFather`** (verified blue checkmark).
+2. Send `/newbot` and follow the prompts (pick a display name and a username ending in `bot`).
+3. Copy the private **Bot Token** that `@BotFather` sends you (example format: `1234567890:ABCdef...`). **Keep this token secret** — anyone with it can control your bot.
+
+### Step B: Connect Your Bot in the App
+1. Open **Telegram Uploader** → tap the **Settings** tab (bottom-right gear icon).
+2. Under **Telegram Bot Authentication**, paste your **Bot Token**.
+3. Tap **Connect & Test Bot**.
+4. When successful, you will see `✅ Connected as: <your bot name> (@<bot_username>)`.
+
+### Step C: Add Your Bot to a Telegram Group or Channel
+1. In **Telegram**, create a private **Group** or **Channel** (or open an existing one).
+2. Add your bot username as a **Member** (for groups) or **Admin** (required for channels and Private Cloud Sync).
+3. Send `/start` or any short message inside that group once so Telegram's Bot API exposes the chat ID to your bot.
+4. Back in **Telegram Uploader** → **Upload** tab → tap **🔄 Refresh Groups**.
+5. **Tip if an older group does not appear:** Telegram's Bot API hides quiet groups after 24 hours. Type the group's numerical ID (usually starting with `-100...`) or `@channel_username` into **Target Chat ID or @channel** and tap **➕ Add**. Once added, the app remembers it permanently in local storage.
+
+---
+
+## 3. Complete Feature Walkthrough
+
+### Upload Tab
+- **Pick Photos/Videos** — opens Android's visual media picker (supports multi-select).
+- **Browse Files** — opens Android's document picker for any file type (`.mp4`, `.mkv`, `.zip`, `.pdf`, raw photos, audio, archives).
+- **Android Share Sheet** — share one or many files straight from your Gallery, Camera, or File Manager directly to **Telegram Uploader**.
+- **Upload Sequence (Sort Order):** Tap a chip right under media selection before queueing:
+  - `As Added`, `Date ↑` (oldest first), `Date ↓` (newest first), `A → Z` (natural order so `part2` comes before `part10`), `Z → A`, `Size ↑`, `Size ↓`.
+  - Every item shows its sequence number (`#1`, `#2`, `#3...`) matching the exact order sent to Telegram.
+- **Destination Chat / Group:**
+  - Automatically remembers your last selected destination across restarts.
+  - **🔄 Refresh Groups** fetches live groups + syncs from Cloud/Mac (if configured).
+  - **🗑 Remove** hides unwanted entries from the dropdown without deleting Telegram history; **👁 Restore Hidden Group(s)** brings them back anytime.
+- **Duplicate Scanner & Auto-Skip:**
+  - Compares file names and byte sizes (plus faststart-remux video tolerance) against uploads from this phone and any synced Mac history.
+  - Tap **⚡ Skip Duplicates** on the warning banner or leave **Auto-skip duplicate files** checked.
+  - Tap **🔍 Check Duplicates** to see how many files are indexed for the selected destination.
+- **Send as Original File / Document:**
+  - Sends uncompressed bytes (`sendDocument`) preserving exact original resolution and file size.
+  - **Automatic protection:** Images larger than `10 MB`, non-web formats (such as `HEIC`/`HEIF`/`DNG`/`RAW`), or ultra-high-resolution images where `width + height > 10,000 px` are routed as documents automatically so Telegram never rejects or compresses them.
+- **Auto-Split Oversized Files:**
+  - **`📱 48 MB (Phone Bot)` (default for phone upload):** Splits files over 48 MB to stay safely under Telegram's 50 MB public Bot API limit. Videos use keyframe-aligned playable MP4 segments; documents/other formats use `.part001`, `.part002` binary parts.
+  - **`💾 1.9 GB (Free TG Export)`:** Splits huge files into `<= 1.9 GB` parts saved to `Downloads/TelegramUploader/` so you can upload them via **Free Telegram** on the companion Mac/Windows/Desktop app (which uses MTProto up to 2 GB).
+- **Instant Video Streaming:** Videos uploaded in media mode send with `supports_streaming=true` so they play inline inside Telegram immediately.
+
+### Queue Tab
+- **Top Pinned Bar & Active Mini-Bar:** Optional pinned stats strip (`Active`, `Done`, `Sent`) and slim live progress bar stay visible across all three tabs (`Upload`, `Queue`, `Settings`) while scrolling.
+- **Background Uploads & Recovery:** Runs via Android `WorkManager` Foreground Service. Transient network drops (DNS hiccups, Wi-Fi loss, timeouts) pause in `retrying` mode without burning retry counts, and built-in **DNS-over-HTTPS (DoH)** fallback keeps `api.telegram.org` reachable if Private DNS breaks.
+- **Queue Controls:**
+  - Per-item **Pause**, **Resume**, **Retry**, **Cancel**, and **⏭ Skip** (on retrying items).
+  - Global **⏸ Pause All** / **▶ Resume All**.
+  - **Retry Failed** / **Clear Failed** and **Clear Finished**.
+  - **✕ Cancel Queued** safely cancels waiting/retrying items only (never deletes delivered Telegram messages or gallery originals).
+- **Live QoS Speed Limit:** Tap `∞ Max`, `1 MB/s`, `2 MB/s`, `5 MB/s`, or `10 MB/s` mid-upload to free bandwidth immediately for calls or streaming without restarting.
+- **Strict Telegram Delivery Order:** Keeps later queued files waiting if an earlier file fails and retries so message order in Telegram stays intact. Tap **⏭ Skip** on any retrying item to let later items go ahead immediately.
+- **Search, Date & Status Filters:**
+  - Search by filename, group name, caption, task ID, or Telegram `#message ID`.
+  - Filter by Date (`All Dates`, `Today`, `Yesterday`, `7 Days`, or pick any date from the calendar).
+  - Filter by Status (`All`, `Active`, `Paused`, `Failed`, `Done`, `Cancelled`).
+- **Session Reports:** Tap **📄 Session Reports** to generate and share plain-text `.txt` summaries (`.csv` and `.json` copies are also saved inside private app storage) showing completed, failed, cancelled, paused, and retried counts.
+
+### Settings Tab
+- **Telegram Bot Authentication:** Connect, test, or disconnect your Bot Token (encrypted with Android Keystore AES-256-GCM).
+- **Private Telegram Cloud Sync (No Wi-Fi Needed):**
+  - Syncs your group list, hidden/migrated group IDs, and completed upload history between Android and Mac/Desktop from anywhere using **1 private Telegram channel/group** where your bot is **Admin** with **Post, Edit & Pin Messages** permissions.
+  - Stores only a compressed gzip index (`telegram_uploader_sync.json.gz`). **Your Bot Token is never uploaded.**
+- **Local Wi-Fi / Mac App Sync:**
+  - Leave the URL blank on the same trusted home Wi-Fi to auto-discover the Mac app via mDNS/Bonjour (`_telegramuploader._tcp`), or enter `http://<mac-ip>:8080`.
+  - **Security note:** Local sync uses plain HTTP for LAN convenience — use only on trusted private Wi-Fi or a private VPN, never expose port `8080` directly to untrusted public networks.
+- **Upload & Cache Toggles:**
+  - **Include filename in Telegram caption:** Blank captions become the filename; custom captions append `📎 <filename>` on a new line so inline videos/photos show filenames in Telegram.
+  - **Strict Telegram delivery order:** Toggle ON/OFF globally.
+  - **Auto-clear temp video cache on finish** + manual **🧹 Clear Upload Cache** button (removes only temporary staged/split copies in app cache — gallery originals and delivered Telegram messages are untouched).
+- **Appearance Themes:** `🌙 Dark`, `⬛ AMOLED (#000000)`, `☀️ Light`, and `🖥 System`.
+- **Keep active upload always in sight:** Toggle the pinned live progress mini-bar.
+- **Daily summary reminder:** Pick a local time for a once-a-day notification summarizing `Done`, `Active`, `Paused`, and `Failed` counts.
+- **About, End-User Guide & `?` Help:** View live Version + Build, open the in-app **End-User Guide**, check **Recent Changes**, **Tips & Tricks**, **Version History**, and tap **`?`** on any section for plain-English help.
+
+---
+
+## 4. Permissions & Privacy Summary
+
+| Permission | Why It Is Used |
+| --- | --- |
+| `INTERNET`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE` | Upload files to `api.telegram.org` and detect connection status. |
+| `CHANGE_WIFI_MULTICAST_STATE` | Auto-discover your companion Mac app on trusted local Wi-Fi (mDNS). |
+| `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_DATA_SYNC` | Keep large uploads running reliably when you switch apps or lock the screen. |
+| `POST_NOTIFICATIONS` | Show live upload progress notifications and optional daily summary reminders (Android 13+). |
+| `READ_MEDIA_*` / `READ_EXTERNAL_STORAGE` (Android 12 and older) | Read files you explicitly choose to upload. |
+
+**Data protection:**
+- **No analytics, ads, trackers, or third-party servers.**
+- **Android Keystore (AES-256-GCM):** Encrypts your stored `bot_token` inside app storage (existing plaintext tokens migrate automatically on first launch after updating to `v1.12.1`).
+- **`android:allowBackup="false"`:** Prevents Android cloud/ADB backups from copying your local settings database or bot token.
+
+---
+
+## 5. Frequently Asked Questions (FAQ)
+
+- **Why is there a 48 MB split limit on Android?**  
+  Telegram's public HTTP Bot API caps single bot uploads at **50 MB**. The `48 MB` preset keeps every part safely under that limit. For single files up to ~1.9 GB (Free Telegram limit), use **`1.9 GB Export`** on Android or upload directly using the companion **Mac / Windows** MTProto app.
+- **My group isn't showing in the dropdown.**  
+  Add your bot to the group, send `/start` in the group once, and tap **🔄 Refresh Groups**. For channels or older quiet groups, paste the `-100...` ID or `@username` and tap **➕ Add**.
+- **Uploads stop when my screen locks.**  
+  Open Android **Settings → Apps → Telegram Uploader → Battery** and choose **Unrestricted** (disable battery optimization), and ensure **Notifications** are enabled.
+- **Can I disconnect or rotate my Bot Token?**  
+  Tap **Disconnect** in **Settings** to wipe the saved token immediately. To invalidate a leaked token permanently, message `@BotFather` → `/mybots` → **API Token** → **Revoke current token**.
+- **Where are Session Reports stored?**  
+  Inside the app's private `files/reports/` folder (`.txt`, `.csv`, and `.json`). Tap **📄 Session Reports → Share** in the **Queue** tab to send or save the summary anywhere.
+- **Does Clear Cache or Cancel Queued delete my photos/videos?**  
+  **No.** Both only remove temporary staged/split cache files inside the app's private cache folder. Your phone gallery and delivered Telegram messages are never modified or deleted.
