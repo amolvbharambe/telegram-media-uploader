@@ -172,9 +172,13 @@ class TestFileSplitter(unittest.IsolatedAsyncioTestCase):
         data = resp.json()
         self.assertTrue(data["success"])
         self.assertEqual(data["split_parts_count"], 3)
-        self.assertEqual(data["queued_count"], 3)
-        tasks = data["tasks"]
+        self.assertEqual(data["queued_count"], 4)  # 3 .partNNN + 1 .RESTORE_INFO.txt
+        all_tasks = data["tasks"]
+        tasks = [t for t in all_tasks if not t["file_name"].endswith(".RESTORE_INFO.txt")]
+        info_tasks = [t for t in all_tasks if t["file_name"].endswith(".RESTORE_INFO.txt")]
         self.assertEqual(len(tasks), 3)
+        self.assertEqual(len(info_tasks), 1)
+        self.assertIn("JOINED_SHA256:", Path(info_tasks[0]["file_path"]).read_text(encoding="utf-8"))
 
         for idx, task in enumerate(tasks, start=1):
             self.assertIn(f"[Part {idx}/3]", task["caption"])
@@ -216,8 +220,8 @@ class TestFileSplitter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status_code, 200, resp.text)
         data = resp.json()
         self.assertEqual(data["split_parts_count"], 3)
-        self.assertEqual(data["queued_count"], 3)
-        self.assertEqual(len(data["tasks"]), 3)
+        self.assertEqual(data["queued_count"], 4)  # 3 .partNNN + 1 .RESTORE_INFO.txt
+        self.assertEqual(len(data["tasks"]), 4)
 
         # Huge unsplit temp copy of big_dump.tar in UPLOADS_DIR should have been unlinked
         top_level_unsplit = [p for p in self._uploads.glob("*_big_dump.tar") if p.is_file()]
@@ -286,9 +290,11 @@ class TestFileSplitter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status_code, 200, resp.text)
         data = resp.json()
         self.assertEqual(data["split_parts_count"], 3)
-        self.assertEqual(data["queued_count"], 3)
-        tasks = data["tasks"]
+        self.assertEqual(data["queued_count"], 4)  # 3 .partNNN + 1 .RESTORE_INFO.txt
+        all_stream_tasks = data["tasks"]
+        tasks = [t for t in all_stream_tasks if not t["file_name"].endswith(".RESTORE_INFO.txt")]
         self.assertEqual(len(tasks), 3)
+        self.assertEqual(len(all_stream_tasks), 4)
 
         # Must NEVER stage full unsplit file in UPLOADS_DIR
         self.assertEqual(list(self._uploads.glob("*_iPhone13*")), [])
@@ -304,9 +310,9 @@ class TestFileSplitter(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(bytes(rebuilt), payload)
 
-        # Deleting all tasks should clean up split files AND the empty split_* directory
+        # Deleting all tasks (parts + RESTORE_INFO.txt) should clean up split files AND the empty split_* directory
         with patch.object(main_mod.queue_manager, "cancel_task"):
-            for t in tasks:
+            for t in all_stream_tasks:
                 del_resp = self.client.delete(f"/api/tasks/{t['id']}")
                 self.assertEqual(del_resp.status_code, 200)
         self.assertFalse(split_dir.exists())
@@ -338,3 +344,51 @@ class TestFileSplitter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(list(out_dir.iterdir())), 2)
         splitter.abort()
         self.assertFalse(out_dir.exists())
+
+    def test_audio_mime_types_and_join_with_sha256_verification(self):
+        expected = {
+            "song.mp3": "audio/mpeg",
+            "track.m4a": "audio/mp4",
+            "hi_res.flac": "audio/flac",
+            "studio.wav": "audio/wav",
+            "voice.ogg": "audio/ogg",
+            "chat.opus": "audio/opus",
+            "radio.aac": "audio/aac",
+            "old.wma": "audio/x-ms-wma",
+            "master.aiff": "audio/aiff",
+            "lossless.alac": "audio/mp4",
+        }
+        dummy = self._tmp_path / "dummy.bin"
+        dummy.write_bytes(b"0")
+        for fname, mime in expected.items():
+            self.assertEqual(media_utils.detect_media_type(fname), "audio")
+            _attrs, _thumb, _stream, actual_mime = media_utils.prepare_telegram_media_attributes(
+                str(dummy), fname, media_type="auto", force_document=False
+            )
+            self.assertEqual(actual_mime, mime, fname)
+
+        # Binary split -> RESTORE_INFO.txt -> lossless join + SHA-256 verification via API
+        src = self._tmp_path / "album.flac"
+        payload = bytes((i * 17 + 11) % 251 for i in range(int(2.2 * 1024 * 1024)))
+        src.write_bytes(payload)
+        parts_dir = self._tmp_path / "flac_parts"
+        parts = media_utils.split_file_binary(str(src), 1024 * 1024, parts_dir, original_name="album.flac")
+        info = media_utils.write_restore_info_file("album.flac", parts, parts_dir)
+        self.assertTrue(Path(info["path"]).exists())
+
+        out_file = self._tmp_path / "rebuilt_album.flac"
+        join_resp = self.client.post("/api/join-local", json={"parts_dir": str(parts_dir), "output_path": str(out_file)})
+        self.assertEqual(join_resp.status_code, 200, join_resp.text)
+        body = join_resp.json()
+        self.assertTrue(body["verified"])
+        self.assertEqual(body["parts_count"], 3)
+        self.assertEqual(out_file.read_bytes(), payload)
+
+        # Corrupt one part -> SHA-256 mismatch must fail cleanly
+        first_part = Path(parts[0]["path"])
+        raw0 = bytearray(first_part.read_bytes())
+        raw0[0] ^= 0xFF
+        first_part.write_bytes(bytes(raw0))
+        bad_resp = self.client.post("/api/join-local", json={"parts_dir": str(parts_dir), "output_path": str(self._tmp_path / "bad.flac")})
+        self.assertEqual(bad_resp.status_code, 400)
+        self.assertFalse((self._tmp_path / "bad.flac").exists())

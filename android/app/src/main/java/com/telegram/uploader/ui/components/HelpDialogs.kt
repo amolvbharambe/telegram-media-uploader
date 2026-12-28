@@ -171,7 +171,9 @@ fun UserGuideDialog(
                         "• Destination dropdown remembers your last chat. Add manual IDs (-100... or @channel), Remove hidden items, or Restore Hidden Groups anytime.\n" +
                         "• Duplicate Scanner & Auto-Skip prevent re-uploading files already delivered (including synced Mac history).\n" +
                         "• Original File/Document keeps uncompressed bytes (photos > 10 MB, HEIC/RAW, or > 10,000 px route automatically).\n" +
-                        "• Auto-Split: 48 MB mode splits large files for Phone Bot API's 50 MB cap (playable MP4 segments or .partNNN chunks). 1.9 GB Export saves parts to Downloads/TelegramUploader for Free Telegram on Mac/Desktop.\n" +
+                        "• Auto-Split: 48 MB mode splits large files for Phone Bot API's 50 MB cap (playable MP4 segments or .partNNN chunks + RESTORE_INFO.txt SHA-256). 1.9 GB Export saves parts to Downloads/TelegramUploader for Mac/Desktop.\n" +
+                        "• Lossless audio support (.mp3/.m4a/.flac/.wav/.ogg/.opus/.aac/.wma/.aiff/.alac) — zero compression or re-encoding.\n" +
+                        "• 🧩 Join Downloaded Split Parts rebuilds .part001/.part002 + RESTORE_INFO.txt into Downloads/TelegramUploader/Joined with SHA-256 check.\n" +
                         "• Videos stream inline automatically."
                 )
                 HorizontalDivider(color = TelegramBorder, thickness = 1.dp)

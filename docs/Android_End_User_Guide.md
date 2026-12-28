@@ -1,6 +1,6 @@
 # Telegram Media Uploader for Android — End-User Guide
 
-**App Version:** `v1.12.2` (`Build 19`)  
+**App Version:** `v1.12.3` (`Build 20`)  
 **Requirements:** Android 8.0+ (`minSdk 26`, tested target Android 15 / `targetSdk 35`)  
 **Privacy:** 100% private & self-hosted — zero telemetry, zero ads, zero third-party cloud tracking.
 
@@ -11,7 +11,7 @@
 ## 1. Install, Upgrade & Uninstall
 
 ### Installing the APK (First Time)
-1. Download `TelegramUploader_v1.12.2_Build19.apk` from the official release page (or from a trusted copy).
+1. Download `TelegramUploader_v1.12.3_Build20.apk` from the official release page (or from a trusted copy).
 2. Tap the downloaded `.apk` file on your Android phone.
 3. If Android asks, enable **Install unknown apps** for your browser or file manager, then tap **Install**.
 4. **Play Protect notice:** Community/sideloaded builds are signed with a developer key rather than distributed on Google Play, so Android Play Protect may show an *"Unknown developer"* or *"More details → Install anyway"* prompt. Only install APKs from sources you trust.
@@ -71,10 +71,12 @@
 - **Send as Original File / Document:**
   - Sends uncompressed bytes (`sendDocument`) preserving exact original resolution and file size.
   - **Automatic protection:** Images larger than `10 MB`, non-web formats (such as `HEIC`/`HEIF`/`DNG`/`RAW`), or ultra-high-resolution images where `width + height > 10,000 px` are routed as documents automatically so Telegram never rejects or compresses them.
-- **Auto-Split Oversized Files:**
-  - **`📱 48 MB (Phone Bot)` (default for phone upload):** Splits files over 48 MB to stay safely under Telegram's 50 MB public Bot API limit. Videos use keyframe-aligned playable MP4 segments; documents/other formats use `.part001`, `.part002` binary parts.
+- **Lossless Music & Audio Support:** Uploads `.mp3`, `.m4a`, `.flac`, `.wav`, `.ogg`, `.opus`, `.aac`, `.wma`, `.aiff`, `.alac`, `.ape`, and `.wv` with exact audio MIME types via `sendAudio` (bit-for-bit original quality, zero re-encoding).
+- **Auto-Split Oversized Files & Rejoining (`RESTORE_INFO.txt` + `Join Split Parts`):**
+  - **`📱 48 MB (Phone Bot)` (default for phone upload):** Splits files over 48 MB to stay safely under Telegram's 50 MB public Bot API limit. Videos use keyframe-aligned playable MP4 segments; audio/documents/other formats use lossless `.part001`, `.part002` binary parts **plus an auto-uploaded `<filename>.RESTORE_INFO.txt`** with SHA-256 checksums and 1-line Mac/Windows join commands.
+  - **`🧩 Join Downloaded Split Parts` button (Upload tab):** Select all downloaded `.part001`, `.part002`… files (and optional `.RESTORE_INFO.txt`) → rebuilds the exact original file into `Downloads/TelegramUploader/Joined/` and verifies SHA-256!
   - **`💾 1.9 GB (Free TG Export)`:** Splits huge files into `<= 1.9 GB` parts saved to `Downloads/TelegramUploader/` so you can upload them via **Free Telegram** on the companion Mac/Windows/Desktop app (which uses MTProto up to 2 GB).
-- **Instant Video Streaming:** Videos uploaded in media mode send with `supports_streaming=true` so they play inline inside Telegram immediately.
+- **Instant Video Streaming:** Videos uploaded in media mode send with `supports_streaming=true` so they play inline inside Telegram immediately. *(Note: On Android, standard `< 10 MB` `.jpg/.png` photos sent with "Send as Original File / Document" OFF may be compressed by Telegram; turn that toggle ON if you want exact uncompressed original photos. Audio and video are never re-encoded.)*
 
 ### Queue Tab
 - **Top Pinned Bar & Active Mini-Bar:** Optional pinned stats strip (`Active`, `Done`, `Sent`) and slim live progress bar stay visible across all three tabs (`Upload`, `Queue`, `Settings`) while scrolling.

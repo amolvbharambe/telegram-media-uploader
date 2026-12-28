@@ -161,6 +161,28 @@ async def cmd_resume(args):
         except Exception as e:
             print(f"\nTask #{t['id']} paused or error: {e}")
 
+def cmd_join(args):
+    """Joins sequential .part001, .part002, ... files back into the original file with SHA-256 verification."""
+    from app import media_utils
+    paths: list[Path] = []
+    for raw in args.inputs:
+        p = Path(os.path.expanduser(raw)).resolve()
+        if p.is_dir():
+            paths.extend(sorted(item for item in p.iterdir() if item.is_file()))
+        elif p.exists():
+            paths.append(p)
+    if not paths:
+        print("Error: No valid files or folders found.")
+        return
+    out_path = Path(os.path.expanduser(args.out)).resolve() if args.out else None
+    try:
+        res = media_utils.join_split_parts(paths, output_path=out_path)
+        ver_label = "SHA-256 VERIFIED" if res["verified"] else "Joined (no RESTORE_INFO.txt checksum found)"
+        print(f"Rebuilt: {res['output_path']} ({format_bytes(res['total_bytes'])}, {res['parts_count']} parts)")
+        print(f"Status : {ver_label} | sha256={res['sha256']}")
+    except Exception as e:
+        print(f"Join failed: {e}")
+
 def main():
     parser = argparse.ArgumentParser(description="Telegram Resumable Media Uploader")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -188,6 +210,11 @@ def main():
     # Resume
     subparsers.add_parser("resume", help="Resume pending/interrupted uploads")
 
+    # Join split parts
+    join_parser = subparsers.add_parser("join", help="Join sequential .part001/.part002 files back into the original file")
+    join_parser.add_argument("inputs", nargs="+", help="Folder containing .partNNN files, or explicit part file paths")
+    join_parser.add_argument("--out", help="Optional destination output file path")
+
     args = parser.parse_args()
 
     if args.command == "auth":
@@ -198,6 +225,8 @@ def main():
         asyncio.run(cmd_queue(args))
     elif args.command == "resume":
         asyncio.run(cmd_resume(args))
+    elif args.command == "join":
+        cmd_join(args)
 
 if __name__ == "__main__":
     main()

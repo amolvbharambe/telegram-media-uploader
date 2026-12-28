@@ -1,6 +1,8 @@
 import os
+import re
 import sys
 import shutil
+import hashlib
 import logging
 import subprocess
 import json
@@ -60,8 +62,27 @@ FFMPEG_PATH = _find_media_binary("ffmpeg")
 FFPROBE_PATH = _find_media_binary("ffprobe")
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".m4v", ".3gp", ".wmv", ".ts"}
-AUDIO_EXTENSIONS = {".mp3", ".m4a", ".flac", ".wav", ".ogg", ".opus", ".aac", ".wma"}
+AUDIO_EXTENSIONS = {
+    ".mp3", ".m4a", ".flac", ".wav", ".ogg", ".opus", ".aac", ".wma",
+    ".aiff", ".aif", ".alac", ".ape", ".wv",
+}
 PHOTO_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+
+AUDIO_MIME_TYPES = {
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".alac": "audio/mp4",
+    ".aac": "audio/aac",
+    ".flac": "audio/flac",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".wma": "audio/x-ms-wma",
+    ".aiff": "audio/aiff",
+    ".aif": "audio/aiff",
+    ".ape": "audio/x-ape",
+    ".wv": "audio/wavpack",
+}
 
 def detect_media_type(filename: str, explicit_type: str = "auto") -> str:
     """Detects whether a file should be treated as video, audio, photo, or document."""
@@ -206,30 +227,56 @@ def get_video_metadata(file_path: str) -> Dict[str, Any]:
     return {"width": 1280, "height": 720, "duration": 1}
 
 def get_audio_metadata(file_path: str) -> Dict[str, Any]:
-    """Extracts duration, performer/artist, and title from an audio file."""
+    """Extracts duration, performer/artist, and title from an audio file (ffprobe first, hachoir fallback)."""
     title = None
     performer = None
     duration = 0
 
-    try:
-        from hachoir.parser import createParser
-        from hachoir.metadata import extractMetadata
+    if FFPROBE_PATH and os.path.exists(file_path):
+        try:
+            cmd = [
+                FFPROBE_PATH,
+                "-v", "error",
+                "-show_entries", "format=duration:format_tags=title,artist,performer,album_artist",
+                "-of", "json",
+                file_path,
+            ]
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+            if res.returncode == 0:
+                fmt = json.loads(res.stdout).get("format", {})
+                if fmt.get("duration"):
+                    try:
+                        duration = int(float(fmt["duration"]))
+                    except (ValueError, TypeError):
+                        pass
+                raw_tags = fmt.get("tags") or {}
+                tags = {str(k).lower(): str(v) for k, v in raw_tags.items() if v}
+                title = tags.get("title") or title
+                performer = tags.get("artist") or tags.get("performer") or tags.get("album_artist") or performer
+        except Exception as e:
+            logger.debug(f"ffprobe audio metadata error: {e}")
 
-        parser = createParser(file_path)
-        if parser:
-            with parser:
-                metadata = extractMetadata(parser)
-                if metadata:
-                    if metadata.has("title"):
-                        title = str(metadata.get("title"))
-                    if metadata.has("author"):
-                        performer = str(metadata.get("author"))
-                    elif metadata.has("artist"):
-                        performer = str(metadata.get("artist"))
-                    if metadata.has("duration"):
-                        duration = int(metadata.get("duration").seconds)
-    except Exception as e:
-        logger.debug(f"Audio metadata extraction error: {e}")
+    if duration <= 0 or not title or not performer:
+        try:
+            from hachoir.parser import createParser
+            from hachoir.metadata import extractMetadata
+
+            parser = createParser(file_path)
+            if parser:
+                with parser:
+                    metadata = extractMetadata(parser)
+                    if metadata:
+                        if not title and metadata.has("title"):
+                            title = str(metadata.get("title"))
+                        if not performer:
+                            if metadata.has("author"):
+                                performer = str(metadata.get("author"))
+                            elif metadata.has("artist"):
+                                performer = str(metadata.get("artist"))
+                        if duration <= 0 and metadata.has("duration"):
+                            duration = int(metadata.get("duration").seconds)
+        except Exception as e:
+            logger.debug(f"Audio metadata extraction error: {e}")
 
     return {
         "title": title or Path(file_path).stem,
@@ -339,7 +386,8 @@ def prepare_telegram_media_attributes(
         attributes.append(video_attr)
 
     elif m_type == "audio":
-        mime_type = "audio/mpeg" if Path(file_name).suffix.lower() == ".mp3" else "audio/mp4"
+        ext = Path(file_name).suffix.lower()
+        mime_type = AUDIO_MIME_TYPES.get(ext, "audio/mpeg")
         meta = get_audio_metadata(file_path)
         audio_attr = types.DocumentAttributeAudio(
             duration=meta["duration"],
@@ -694,6 +742,299 @@ def split_video_by_size(
         return None
 
 
+def split_audio_by_size(
+    file_path: str,
+    max_part_bytes: int,
+    output_dir: Path,
+    original_name: Optional[str] = None,
+) -> Optional[List[Dict[str, Any]]]:
+    """
+    Splits an oversized audio file into sequential playable tracks (no re-encoding via ffmpeg -c copy)
+    each <= max_part_bytes so Telegram's music player plays them back-to-back without joining.
+    Returns None if ffmpeg/ffprobe cannot safely stream-copy the container so caller falls back to binary split.
+    """
+    if not FFMPEG_PATH or not FFPROBE_PATH:
+        return None
+    total_dur, total_size = _probe_duration_and_size(file_path)
+    if total_dur <= 2.0 or total_size <= 0:
+        return None
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    src_name = Path(original_name or file_path).name
+    stem = Path(src_name).stem
+    ext = Path(src_name).suffix.lower() or ".mp3"
+    if ext not in (".mp3", ".m4a", ".flac", ".wav", ".ogg", ".opus", ".aac", ".aiff", ".aif"):
+        return None
+
+    # Estimate duration per segment conservatively (~90% of cap) and split with lossless stream copy
+    target_ratio = max(0.05, min(0.95, (max_part_bytes * 0.88) / total_size))
+    seg_dur = max(1.0, total_dur * target_ratio)
+    cursor = 0.0
+    temp_parts: List[Path] = []
+    idx = 1
+
+    try:
+        while cursor < total_dur - 0.5 and idx <= 100:
+            tmp_out = output_dir / f"aud_{idx:03d}{ext}"
+            dur_cap = seg_dur
+            retry = 0
+            part_dur = 0.0
+            part_size = 0
+            while retry < 4:
+                cmd = [
+                    FFMPEG_PATH,
+                    "-y",
+                    "-ss", f"{cursor:.3f}",
+                    "-i", file_path,
+                    "-t", f"{dur_cap:.3f}",
+                    "-vn",
+                    "-c", "copy",
+                    str(tmp_out),
+                ]
+                res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=300)
+                if res.returncode != 0 or not tmp_out.exists() or tmp_out.stat().st_size == 0:
+                    raise RuntimeError(res.stderr.decode(errors="ignore")[-200:])
+                part_dur, part_size = _probe_duration_and_size(str(tmp_out))
+                if part_size <= max_part_bytes:
+                    break
+                retry += 1
+                dur_cap *= 0.80
+
+            if part_size > max_part_bytes or part_dur < 0.25:
+                raise RuntimeError(f"Audio segment {idx} out of bounds ({part_size} bytes, {part_dur}s)")
+
+            temp_parts.append(tmp_out)
+            cursor += part_dur
+            idx += 1
+
+        if not temp_parts:
+            return None
+
+        total_count = len(temp_parts)
+        width = max(2, len(str(total_count)))
+        result_parts: List[Dict[str, Any]] = []
+        for i, t_path in enumerate(temp_parts, start=1):
+            final_name = f"{stem}_part{i:0{width}d}of{total_count:0{width}d}{ext}"
+            final_path = output_dir / final_name
+            t_path.rename(final_path)
+            sz = final_path.stat().st_size
+            result_parts.append({
+                "path": str(final_path),
+                "file_name": final_name,
+                "file_size": sz,
+                "original_file_size": sz,
+                "media_type": "audio",
+                "force_document": False,
+                "part_index": i,
+                "total_parts": total_count,
+                "is_split": True,
+                "is_split_binary": False,
+                "source_name": src_name,
+            })
+        return result_parts
+    except Exception as e:
+        logger.warning(f"Audio stream-copy split failed for {file_path}, falling back to binary split: {e}")
+        for p in temp_parts:
+            p.unlink(missing_ok=True)
+        for p in output_dir.glob(f"aud_*{ext}"):
+            p.unlink(missing_ok=True)
+        return None
+
+
+def sha256_file(file_path: Path) -> str:
+    h = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        while chunk := f.read(4 * 1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def write_restore_info_file(
+    source_name: str,
+    binary_parts: List[Dict[str, Any]],
+    output_dir: Path,
+) -> Dict[str, Any]:
+    """
+    Creates <source_name>.RESTORE_INFO.txt with part order, byte sizes, SHA-256 checksums
+    (per-part and whole-file), and copy-paste Mac/Linux/Windows join commands.
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    clean_name = Path(source_name).name
+    ordered = sorted(binary_parts, key=lambda p: int(p.get("part_index") or 0))
+    joined_hasher = hashlib.sha256()
+    total_bytes = 0
+    part_lines: List[str] = []
+    win_parts_expr: List[str] = []
+
+    for p in ordered:
+        p_path = Path(p["path"])
+        p_name = p["file_name"]
+        p_hash = hashlib.sha256()
+        p_size = 0
+        with open(p_path, "rb") as fp:
+            while chunk := fp.read(4 * 1024 * 1024):
+                p_hash.update(chunk)
+                joined_hasher.update(chunk)
+                p_size += len(chunk)
+        total_bytes += p_size
+        part_lines.append(f"PART {int(p['part_index']):03d} | {p_name} | {p_size} | {p_hash.hexdigest()}")
+        win_parts_expr.append(f'"{p_name}"')
+
+    joined_sha = joined_hasher.hexdigest()
+    info_name = f"{clean_name}.RESTORE_INFO.txt"
+    info_path = output_dir / info_name
+    content = "\n".join([
+        "Telegram Media Uploader — Split Archive Restore Info",
+        f"ORIGINAL_NAME: {clean_name}",
+        f"TOTAL_PARTS: {len(ordered)}",
+        f"TOTAL_BYTES: {total_bytes}",
+        f"JOINED_SHA256: {joined_sha}",
+        "",
+        "--- PARTS (ORDER | FILENAME | BYTES | SHA256) ---",
+        *part_lines,
+        "",
+        "--- HOW TO JOIN MANUALLY (LOSSLESS) ---",
+        f'macOS / Linux Terminal: cat "{clean_name}.part"* > "{clean_name}"',
+        f'Windows CMD:            copy /b {"+".join(win_parts_expr)} "{clean_name}"',
+        f'Verify SHA-256 (macOS): shasum -a 256 "{clean_name}"',
+        f'Verify SHA-256 (Win):   certutil -hashfile "{clean_name}" SHA256',
+        "",
+        "Or open Telegram Uploader -> Join Split Parts (or run: python cli.py join <folder>).",
+        "",
+    ])
+    info_path.write_text(content, encoding="utf-8")
+    sz = info_path.stat().st_size
+    return {
+        "path": str(info_path),
+        "file_name": info_name,
+        "file_size": sz,
+        "original_file_size": sz,
+        "media_type": "document",
+        "force_document": True,
+        "is_restore_info": True,
+        "joined_sha256": joined_sha,
+        "source_name": clean_name,
+    }
+
+
+def parse_restore_info(info_path: Path) -> Dict[str, Any]:
+    meta: Dict[str, Any] = {"original_name": "", "total_parts": 0, "total_bytes": 0, "joined_sha256": "", "parts": {}}
+    if not info_path.exists():
+        return meta
+    for raw_line in info_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.strip()
+        if line.startswith("ORIGINAL_NAME:"):
+            meta["original_name"] = line.split(":", 1)[1].strip()
+        elif line.startswith("TOTAL_PARTS:"):
+            meta["total_parts"] = int(line.split(":", 1)[1].strip() or 0)
+        elif line.startswith("TOTAL_BYTES:"):
+            meta["total_bytes"] = int(line.split(":", 1)[1].strip() or 0)
+        elif line.startswith("JOINED_SHA256:"):
+            meta["joined_sha256"] = line.split(":", 1)[1].strip().lower()
+        elif line.startswith("PART "):
+            cols = [c.strip() for c in line.split("|")]
+            if len(cols) >= 4:
+                meta["parts"][cols[1]] = {"bytes": int(cols[2] or 0), "sha256": cols[3].lower()}
+    return meta
+
+
+_PART_NAME_RE = re.compile(r"^(?P<base>.+)\.part(?P<num>\d+)$", re.IGNORECASE)
+
+
+def join_split_parts(
+    part_paths: List[Path],
+    output_path: Optional[Path] = None,
+    restore_info_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Rebuilds the exact original file from sequential .part001, .part002, ... chunks.
+    Verifies per-part and whole-file SHA-256 checksums if a .RESTORE_INFO.txt file is supplied
+    or discovered beside the parts. Never deletes source part files.
+    """
+    matched = []
+    discovered_info: Optional[Path] = restore_info_path
+    for raw in part_paths:
+        p = Path(raw)
+        if not p.exists() or not p.is_file():
+            continue
+        if p.name.endswith(".RESTORE_INFO.txt") and discovered_info is None:
+            discovered_info = p
+            continue
+        m = _PART_NAME_RE.match(p.name)
+        if m:
+            matched.append((int(m.group("num")), m.group("base"), p))
+
+    if not matched:
+        raise ValueError("No valid .part001 / .part002 files found to join.")
+
+    matched.sort(key=lambda item: item[0])
+    bases = {item[1] for item in matched}
+    if len(bases) > 1:
+        raise ValueError(f"Mixed split archives detected: {sorted(bases)}. Pick parts from one file at a time.")
+
+    base_name = matched[0][1]
+    expected_nums = list(range(1, len(matched) + 1))
+    actual_nums = [item[0] for item in matched]
+    if actual_nums != expected_nums:
+        missing = sorted(set(range(1, max(actual_nums) + 1)) - set(actual_nums))
+        raise ValueError(f"Missing part(s) for '{base_name}': {missing}. Download all parts in sequence first.")
+
+    if discovered_info is None:
+        candidate = matched[0][2].parent / f"{base_name}.RESTORE_INFO.txt"
+        if candidate.exists():
+            discovered_info = candidate
+
+    meta = parse_restore_info(discovered_info) if discovered_info else {}
+    if meta.get("total_parts") and meta["total_parts"] != len(matched):
+        raise ValueError(
+            f"Expected {meta['total_parts']} part(s) per RESTORE_INFO.txt, found {len(matched)}."
+        )
+
+    dest = Path(output_path) if output_path else (matched[0][2].parent / (meta.get("original_name") or base_name))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dest = dest.with_suffix(dest.suffix + ".joining_tmp")
+
+    joined_hasher = hashlib.sha256()
+    total_bytes = 0
+    try:
+        with open(tmp_dest, "wb") as out_f:
+            for _num, _base, part_file in matched:
+                part_hasher = hashlib.sha256()
+                with open(part_file, "rb") as in_f:
+                    while chunk := in_f.read(8 * 1024 * 1024):
+                        out_f.write(chunk)
+                        part_hasher.update(chunk)
+                        joined_hasher.update(chunk)
+                        total_bytes += len(chunk)
+                expected_part = (meta.get("parts") or {}).get(part_file.name)
+                if expected_part and expected_part.get("sha256") and part_hasher.hexdigest() != expected_part["sha256"]:
+                    raise ValueError(f"SHA-256 mismatch on {part_file.name} (file may be incomplete or corrupted).")
+
+        final_sha = joined_hasher.hexdigest()
+        expected_joined_sha = (meta.get("joined_sha256") or "").lower()
+        verified = False
+        if expected_joined_sha:
+            if final_sha != expected_joined_sha:
+                raise ValueError(
+                    f"Joined SHA-256 mismatch! Expected {expected_joined_sha[:12]}..., got {final_sha[:12]}..."
+                )
+            verified = True
+
+        os.replace(tmp_dest, dest)
+        return {
+            "output_path": str(dest),
+            "file_name": dest.name,
+            "total_bytes": total_bytes,
+            "parts_count": len(matched),
+            "sha256": final_sha,
+            "verified": verified,
+            "restore_info_used": bool(discovered_info),
+        }
+    except Exception:
+        tmp_dest.unlink(missing_ok=True)
+        raise
+
+
 def prepare_upload_parts(
     file_path: str,
     original_name: str,
@@ -705,7 +1046,8 @@ def prepare_upload_parts(
 ) -> List[Dict[str, Any]]:
     """
     Returns [single_item] if file_size <= max_part_bytes, otherwise splits the file into
-    <= max_part_bytes segments (playable MP4 segments for video in 'auto' mode, or binary .partNNN).
+    <= max_part_bytes segments (playable MP4 for video, playable tracks for audio in 'auto' mode,
+    or lossless binary .partNNN with companion .RESTORE_INFO.txt).
     """
     src_size = os.path.getsize(file_path)
     if max_part_bytes <= 0 or src_size <= max_part_bytes:
@@ -734,6 +1076,16 @@ def prepare_upload_parts(
         )
         if video_parts:
             return video_parts
+
+    if split_mode != "binary" and not force_document and detected == "audio":
+        audio_parts = split_audio_by_size(
+            file_path=file_path,
+            max_part_bytes=max_part_bytes,
+            output_dir=out_dir,
+            original_name=original_name,
+        )
+        if audio_parts:
+            return audio_parts
 
     return split_file_binary(
         file_path=file_path,

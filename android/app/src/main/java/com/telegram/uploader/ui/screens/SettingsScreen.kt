@@ -690,12 +690,12 @@ fun SettingsScreen() {
                         Text("📖 Open End-User Guide ($appVersionLabel)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
                     HorizontalDivider(color = TelegramBorder, thickness = 1.dp)
-                    Text("✨ Recent Changes (v1.12.2 Build 19)", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text("✨ Recent Changes (v1.12.3 Build 20)", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     Text(
-                        text = "• Added Queue Group Filter dropdown & Cards ↔ Compact view toggle.\n" +
-                               "• Added visible 📌 Always Active filter toggle & Custom typed QoS MB/s input.\n" +
-                               "• Added 🗑 Delete Extra Copy for indexed duplicates inside Group Media Scanner (requires bot Admin delete permission).\n" +
-                               "• Keeps Android Keystore AES-256-GCM encryption, allowBackup=false, in-app End-User Guide & ? Help.",
+                        text = "• Full audio format MIME routing (.flac, .wav, .ogg, .opus, .aac, .wma, .aiff, .alac, .ape, .wv) — lossless bit-for-bit.\n" +
+                               "• Auto-uploaded .RESTORE_INFO.txt with SHA-256 + Mac/Windows join commands for binary split files.\n" +
+                               "• New 🧩 Join Downloaded Split Parts button (rebuilds .part001/.part002 into Downloads/TelegramUploader/Joined with SHA-256 verification).\n" +
+                               "• Keeps Group filter, Compact View, Always Active chip, Custom QoS, Delete Extra Copy & Keystore encryption.",
                         color = TextSecondary,
                         fontSize = 12.sp,
                         lineHeight = 18.sp
@@ -714,7 +714,8 @@ fun SettingsScreen() {
                     }
                     if (showVersionHistory) {
                         Text(
-                            text = "• v1.12.2 (Build 19): Queue Group Filter dropdown, Compact View toggle, Always Active chip, Custom QoS MB/s & Delete Extra Copy for indexed duplicates.\n" +
+                            text = "• v1.12.3 (Build 20): Full lossless audio MIME routing (.flac/.wav/.ogg/.opus/.aac), RESTORE_INFO.txt SHA-256 & in-app Join Split Parts tool.\n" +
+                                   "• v1.12.2 (Build 19): Queue Group Filter dropdown, Compact View toggle, Always Active chip, Custom QoS MB/s & Delete Extra Copy for indexed duplicates.\n" +
                                    "• v1.12.1 (Build 18): Android Keystore AES-256-GCM bot token encryption, allowBackup=false, in-app End-User Guide & full ? Help coverage.\n" +
                                    "• v1.12.0 (Build 17): Themes, reminders, active mini-bar, ? help, QoS, reports, strict order, search/date filters, filename captions.\n" +
                                    "• v1.11.0 (Build 16): Upload sequence sort chips.\n" +

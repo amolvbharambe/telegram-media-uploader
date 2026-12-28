@@ -231,6 +231,111 @@ function closeUserGuideModal() {
   if (modal) modal.style.display = "none";
 }
 
+function openJoinModal() {
+  const modal = document.getElementById("join-modal");
+  if (!modal) return;
+  const chatInput = document.getElementById("join-tg-chat-input");
+  const curTarget = document.getElementById("target-chat-input")?.value?.trim() || localStorage.getItem("tg_default_target_chat") || "";
+  if (chatInput && !chatInput.value.trim() && curTarget) chatInput.value = curTarget;
+  modal.style.display = "flex";
+}
+
+function closeJoinModal() {
+  const modal = document.getElementById("join-modal");
+  if (modal) modal.style.display = "none";
+}
+
+async function runJoinLocal() {
+  const dirVal = (document.getElementById("join-local-dir-input")?.value || "").trim();
+  const outVal = (document.getElementById("join-local-out-input")?.value || "").trim();
+  const statusEl = document.getElementById("join-local-status");
+  if (!dirVal) {
+    showToast("Enter the folder containing .part001, .part002... files first.", "warning");
+    return;
+  }
+  if (statusEl) statusEl.innerText = "⏳ Joining parts & checking SHA-256...";
+  try {
+    const res = await fetch("/api/join-local", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ parts_dir: dirVal, output_path: outVal || null })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Join failed");
+    const ver = data.verified ? "✅ SHA-256 VERIFIED" : "ℹ️ Joined (no RESTORE_INFO.txt)";
+    if (statusEl) statusEl.innerText = `${ver} • Saved: ${data.output_path} (${formatBytes(data.total_bytes)}, ${data.parts_count} parts)`;
+    showToast(`Joined ${data.file_name} (${formatBytes(data.total_bytes)})!`, "success");
+  } catch (e) {
+    if (statusEl) statusEl.innerText = `❌ ${e.message}`;
+    showToast(`Join failed: ${e.message}`, "error");
+  }
+}
+
+async function scanTelegramSplitSets() {
+  const chatVal = (document.getElementById("join-tg-chat-input")?.value || "").trim();
+  const listEl = document.getElementById("join-tg-list");
+  if (!chatVal) {
+    showToast("Enter a Target Chat ID (-100...) or @channel first.", "warning");
+    return;
+  }
+  if (listEl) listEl.innerHTML = "Scanning Telegram chat for split archives...";
+  try {
+    const res = await fetch(`/api/telegram/split-groups?target_chat=${encodeURIComponent(chatVal)}&limit=500`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Scan failed");
+    const sets = data.split_sets || [];
+    if (sets.length === 0) {
+      listEl.innerHTML = `<div>No <code>.partNNN</code> split sets found in recent messages of this chat.</div>`;
+      return;
+    }
+    listEl.innerHTML = sets.map(s => `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;background:var(--bg-card);border:1px solid var(--border-color);border-radius:6px;padding:0.55rem 0.7rem;flex-wrap:wrap;">
+        <div>
+          <div style="font-weight:600;color:var(--text-primary);">${escapeHtml(s.base_name)}</div>
+          <div style="font-size:0.72rem;color:var(--text-secondary);">${s.parts_count} part(s) • ${formatBytes(s.total_bytes)} ${s.has_restore_info ? "• ✅ SHA-256 Restore Info" : ""}</div>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" onclick='runDownloadAndJoin(${JSON.stringify(chatVal)}, ${JSON.stringify(s.base_name)}, this)'>⬇️ Download &amp; Join</button>
+      </div>
+    `).join("");
+  } catch (e) {
+    if (listEl) listEl.innerHTML = `<div style="color:var(--accent-red);">❌ ${escapeHtml(e.message)}</div>`;
+  }
+}
+
+async function runDownloadAndJoin(targetChat, baseName, btnEl) {
+  const outDir = (document.getElementById("join-tg-outdir-input")?.value || "").trim();
+  const listEl = document.getElementById("join-tg-list");
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.innerText = "⏳ Downloading...";
+  }
+  showToast(`Downloading & joining ${baseName}...`, "info");
+  try {
+    const res = await fetch("/api/telegram/download-and-join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target_chat: targetChat, base_name: baseName, output_dir: outDir })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Download & join failed");
+    const ver = data.verified ? "✅ SHA-256 VERIFIED" : "Joined";
+    if (listEl) {
+      const note = document.createElement("div");
+      note.style.cssText = "color:var(--accent-green);font-size:0.78rem;padding:0.4rem 0;";
+      note.innerText = `${ver}: ${data.output_path} (${formatBytes(data.total_bytes)})`;
+      listEl.prepend(note);
+    }
+    showToast(`Rebuilt ${data.file_name} (${formatBytes(data.total_bytes)})!`, "success");
+  } catch (e) {
+    showToast(`Download & join failed: ${e.message}`, "error");
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.innerText = "⬇️ Download & Join";
+    }
+  }
+}
+
 function restoreSavedDestination(serverChat = "", serverTitle = "") {
   const savedChat = (localStorage.getItem("tg_default_target_chat") || serverChat || "").trim();
   const savedTitle = (localStorage.getItem("tg_default_chat_title") || serverTitle || "").trim();
@@ -1036,7 +1141,7 @@ async function checkStatus() {
       const sockLabel = sockCount > 1 ? `${sockCount}x sockets` : "1x socket";
       const fileLabel = fileCount > 1 ? ` • ${fileCount} files` : "";
       const qosLabel = qosMbps > 0 ? ` • QoS ${qosMbps} MB/s` : "";
-      const verLabel = data.app_version ? `v${data.app_version}${data.app_build ? ` (Build ${data.app_build})` : ""}` : "v1.7.3 (Build 10)";
+      const verLabel = data.app_version ? `v${data.app_version}${data.app_build ? ` (Build ${data.app_build})` : ""}` : "v1.7.4 (Build 11)";
       engineSubEl.innerText = `${sockLabel}${fileLabel}${qosLabel} • ${verLabel}`;
     }
     if (Array.isArray(data.held_task_ids)) {

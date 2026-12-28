@@ -367,6 +367,43 @@ fun UploadScreen(
                         }
                     }
 
+                    Spacer(modifier = Modifier.height(8.dp))
+                    var isJoining by remember { mutableStateOf(false) }
+                    val joinPicker = rememberLauncherForActivityResult(
+                        contract = ActivityResultContracts.OpenMultipleDocuments()
+                    ) { uris ->
+                        if (uris.isNotEmpty()) {
+                            scope.launch {
+                                isJoining = true
+                                try {
+                                    val res = com.telegram.uploader.utils.JoinPartsHelper.joinSelectedPartsToDownloads(context, uris)
+                                    val verNote = if (res.verified) " • SHA-256 verified ✓" else ""
+                                    Toast.makeText(
+                                        context,
+                                        "Rebuilt ${res.fileName} (${formatBytes(res.totalBytes)})$verNote → ${res.savedLocation}",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                } catch (e: Exception) {
+                                    Toast.makeText(context, "Join failed: ${e.message}", Toast.LENGTH_LONG).show()
+                                } finally {
+                                    isJoining = false
+                                }
+                            }
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = { joinPicker.launch(arrayOf("*/*")) },
+                        enabled = !isJoining,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = if (isJoining) "⏳ Joining Split Parts..." else "🧩 Join Downloaded Split Parts (.part001 + RESTORE_INFO)",
+                            fontSize = 11.sp,
+                            color = TelegramLightBlue
+                        )
+                    }
+
                     // Duplicate warning banner
                     if (duplicateCount > 0) {
                         Spacer(modifier = Modifier.height(10.dp))
@@ -970,12 +1007,25 @@ fun UploadScreen(
 
                                         if (parts.size > 1) splitPartsTotal += parts.size
                                         val baseCaption = caption.trim()
-                                        for (part in parts) {
-                                            val partCaption = if (part.totalParts > 1) {
-                                                val prefix = "[Part ${part.partIndex}/${part.totalParts}]"
-                                                if (baseCaption.isNotEmpty()) "$prefix $baseCaption" else "$prefix ${part.sourceName}"
-                                            } else {
-                                                baseCaption
+                                        val binaryParts = parts.filter { it.isBinaryPart }
+                                        val enqueueList = if (binaryParts.size > 1) {
+                                            try {
+                                                parts + FileSplitter.writeRestoreInfoForBinaryParts(context, media.name, binaryParts)
+                                            } catch (_: Exception) {
+                                                parts
+                                            }
+                                        } else {
+                                            parts
+                                        }
+                                        for (part in enqueueList) {
+                                            val partCaption = when {
+                                                part.fileName.endsWith(".RESTORE_INFO.txt", ignoreCase = true) ->
+                                                    "[Restore Info] ${part.sourceName} — SHA-256 & 1-line join commands"
+                                                part.totalParts > 1 -> {
+                                                    val prefix = "[Part ${part.partIndex}/${part.totalParts}]"
+                                                    if (baseCaption.isNotEmpty()) "$prefix $baseCaption" else "$prefix ${part.sourceName}"
+                                                }
+                                                else -> baseCaption
                                             }
                                             val task = UploadTask(
                                                 uriString = part.uriString,
@@ -1260,7 +1310,7 @@ private fun extractMediaInfo(context: Context, uri: Uri): SelectedMedia {
     val mediaType = when {
         mimeType.startsWith("video/") || lowerName.endsWith(".mp4") || lowerName.endsWith(".mkv") || lowerName.endsWith(".mov") || lowerName.endsWith(".webm") -> "video"
         mimeType.startsWith("image/") || lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg") || lowerName.endsWith(".png") || lowerName.endsWith(".webp") || lowerName.endsWith(".gif") || lowerName.endsWith(".heic") || lowerName.endsWith(".heif") || lowerName.endsWith(".dng") || lowerName.endsWith(".avif") -> "photo"
-        mimeType.startsWith("audio/") || lowerName.endsWith(".mp3") || lowerName.endsWith(".m4a") || lowerName.endsWith(".flac") || lowerName.endsWith(".wav") -> "audio"
+        mimeType.startsWith("audio/") || lowerName.endsWith(".mp3") || lowerName.endsWith(".m4a") || lowerName.endsWith(".flac") || lowerName.endsWith(".wav") || lowerName.endsWith(".ogg") || lowerName.endsWith(".opus") || lowerName.endsWith(".aac") || lowerName.endsWith(".wma") || lowerName.endsWith(".aiff") || lowerName.endsWith(".aif") || lowerName.endsWith(".alac") || lowerName.endsWith(".ape") || lowerName.endsWith(".wv") -> "audio"
         else -> "document"
     }
 

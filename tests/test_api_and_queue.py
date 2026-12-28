@@ -284,8 +284,8 @@ class TestApiAndQueue(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status_res.status_code, 200)
         body = status_res.json()
         self.assertEqual(body["config"]["parallel_mtproto_sockets"], 3)
-        self.assertEqual(body["app_version"], "1.7.3")
-        self.assertEqual(body["app_build"], 10)
+        self.assertEqual(body["app_version"], "1.7.4")
+        self.assertEqual(body["app_build"], 11)
 
     async def test_upload_local_and_scan_sort_order(self):
         sort_dir = DATA_DIR / "sort_order_test"

@@ -173,6 +173,18 @@ class DestinationPrefRequest(BaseModel):
 class ReportExportRequest(BaseModel):
     session_id: Optional[str] = None
 
+class JoinLocalRequest(BaseModel):
+    parts_dir: str = ""
+    part_paths: Optional[List[str]] = None
+    output_path: Optional[str] = None
+    restore_info_path: Optional[str] = None
+
+class TelegramDownloadJoinRequest(BaseModel):
+    target_chat: str
+    base_name: str
+    output_dir: str = ""
+    limit: int = 500
+
 class CheckDuplicatesRequest(BaseModel):
     target_chat: str
     files: Optional[List[Dict[str, Any]]] = None
@@ -358,8 +370,8 @@ async def get_status():
         "auth": auth_status,
         "stats": stats,
         "queue_paused": queue_manager.is_queue_paused,
-        "app_version": "1.7.3",
-        "app_build": 10,
+        "app_version": "1.7.4",
+        "app_build": 11,
         "held_task_ids": sorted(queue_manager.get_held_task_ids()),
         "creator": _load_creator_profile(),
         "config": {
@@ -1059,6 +1071,42 @@ async def _enqueue_prepared_parts(
         created.append(task)
         await queue_manager.broadcast("task_queued", {"task": task})
 
+    binary_parts = [p for p in parts if p.get("is_split_binary") and Path(p["path"]).exists()]
+    if len(binary_parts) > 1:
+        from . import media_utils as _mu
+        try:
+            src_name = binary_parts[0]["source_name"]
+            info_meta = await asyncio.to_thread(
+                _mu.write_restore_info_file,
+                src_name,
+                binary_parts,
+                Path(binary_parts[0]["path"]).parent,
+            )
+            info_size = int(info_meta["file_size"])
+            seq_val = (int(sequence_order) * 100 + len(parts) + 1) if sequence_order else 0
+            info_task_id = await db.create_task(
+                file_path=str(info_meta["path"]),
+                file_name=info_meta["file_name"],
+                file_size=info_size,
+                original_file_size=info_size,
+                file_id=helpers.generate_random_long(),
+                target_chat=target_chat,
+                chat_title=chat_title,
+                caption=f"[Restore Info] {src_name} — SHA-256 & 1-line join commands (use Join Split Parts tool)",
+                media_type="document",
+                force_document=True,
+                chunk_size=chunk_size,
+                total_parts=max(1, (info_size + chunk_size - 1) // chunk_size),
+                max_retries=max_retries,
+                session_id=session_id,
+                sequence_order=seq_val,
+            )
+            info_task = await db.get_task(info_task_id)
+            created.append(info_task)
+            await queue_manager.broadcast("task_queued", {"task": info_task})
+        except Exception as e:
+            logger.warning(f"Could not generate RESTORE_INFO.txt: {e}")
+
     return created, skipped, split_count
 
 
@@ -1562,6 +1610,134 @@ async def export_session_report(req: Optional[ReportExportRequest] = None):
         raise HTTPException(status_code=404, detail="No upload tasks available to export.")
     meta = await asyncio.to_thread(reports.write_session_report, sid, tasks)
     return {"success": True, "report": meta}
+
+@app.post("/api/join-local")
+async def join_local_parts(req: JoinLocalRequest):
+    """Joins downloaded .part001, .part002, ... files on disk and verifies SHA-256 if RESTORE_INFO.txt is present."""
+    from . import media_utils as _mu
+    candidates: List[Path] = []
+    if req.part_paths:
+        candidates = [Path(os.path.expanduser(p.strip())) for p in req.part_paths if p.strip()]
+    elif req.parts_dir.strip():
+        d = Path(os.path.expanduser(req.parts_dir.strip()))
+        if not d.exists() or not d.is_dir():
+            raise HTTPException(status_code=404, detail=f"Folder not found: {d}")
+        candidates = sorted(p for p in d.iterdir() if p.is_file())
+    else:
+        raise HTTPException(status_code=400, detail="Provide either parts_dir or part_paths.")
+
+    out_path = Path(os.path.expanduser(req.output_path.strip())) if (req.output_path and req.output_path.strip()) else None
+    info_path = Path(os.path.expanduser(req.restore_info_path.strip())) if (req.restore_info_path and req.restore_info_path.strip()) else None
+    try:
+        res = await asyncio.to_thread(_mu.join_split_parts, candidates, out_path, info_path)
+        return {"success": True, **res}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Join failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/telegram/split-groups")
+async def list_telegram_split_groups(target_chat: str = Query(...), limit: int = Query(300)):
+    """Finds binary split part sets (.part001, .part002, ...) inside a Telegram chat via MTProto."""
+    from . import media_utils as _mu
+    try:
+        scan = await telegram_manager.scan_group_media(target_chat.strip(), limit=max(50, min(1000, int(limit))))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    grouped: Dict[str, Dict[str, Any]] = {}
+    info_msgs: Dict[str, int] = {}
+    for item in scan.get("media_items", []):
+        fname = (item.get("file_name") or "").strip()
+        if fname.endswith(".RESTORE_INFO.txt"):
+            info_msgs[fname[:-len(".RESTORE_INFO.txt")]] = int(item["message_id"])
+            continue
+        m = _mu._PART_NAME_RE.match(fname)
+        if not m:
+            continue
+        base = m.group("base")
+        part_num = int(m.group("num"))
+        entry = grouped.setdefault(base, {"base_name": base, "parts": {}, "total_bytes": 0, "has_restore_info": False})
+        if part_num not in entry["parts"]:
+            sz = int(item.get("file_size") or 0)
+            entry["parts"][part_num] = {"part_num": part_num, "file_name": fname, "file_size": sz, "message_id": int(item["message_id"])}
+            entry["total_bytes"] += sz
+
+    sets = []
+    for base, entry in grouped.items():
+        ordered_parts = [entry["parts"][k] for k in sorted(entry["parts"].keys())]
+        sets.append({
+            "base_name": base,
+            "parts_count": len(ordered_parts),
+            "total_bytes": entry["total_bytes"],
+            "has_restore_info": base in info_msgs,
+            "restore_info_message_id": info_msgs.get(base),
+            "parts": ordered_parts,
+        })
+    return {"success": True, "split_sets": sorted(sets, key=lambda s: s["base_name"].lower()), "error_notice": scan.get("error_notice")}
+
+@app.post("/api/telegram/download-and-join")
+async def download_and_join_from_telegram(req: TelegramDownloadJoinRequest):
+    """Downloads .part001..N (+ RESTORE_INFO.txt if present) in exact sequence via MTProto and joins them losslessly."""
+    from . import media_utils as _mu
+    client = await telegram_manager.get_client()
+    if not client or not await client.is_user_authorized():
+        raise HTTPException(status_code=400, detail="Telegram client is not connected.")
+
+    target_chat = req.target_chat.strip()
+    base_name = Path(req.base_name.strip()).name
+    if not target_chat or not base_name:
+        raise HTTPException(status_code=400, detail="target_chat and base_name are required.")
+
+    out_dir = Path(os.path.expanduser(req.output_dir.strip())) if req.output_dir.strip() else (Path.home() / "Downloads" / "TelegramUploader_Joined")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    work_dir = out_dir / f".tg_join_{helpers.generate_random_long()}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        entity = await telegram_manager.resolve_target(target_chat)
+        parts_by_num: Dict[int, Any] = {}
+        restore_msg = None
+        async for msg in client.iter_messages(entity, limit=max(100, min(2000, int(req.limit)))):
+            if not msg.file or not msg.file.name:
+                continue
+            fname = msg.file.name.strip()
+            if fname == f"{base_name}.RESTORE_INFO.txt" and restore_msg is None:
+                restore_msg = msg
+                continue
+            m = _mu._PART_NAME_RE.match(fname)
+            if m and m.group("base") == base_name:
+                num = int(m.group("num"))
+                if num not in parts_by_num:
+                    parts_by_num[num] = (fname, msg)
+
+        if not parts_by_num:
+            raise HTTPException(status_code=404, detail=f"No .partNNN files found for '{base_name}' in {target_chat}.")
+
+        downloaded_paths: List[Path] = []
+        restore_path: Optional[Path] = None
+        if restore_msg is not None:
+            restore_path = work_dir / f"{base_name}.RESTORE_INFO.txt"
+            await client.download_media(restore_msg, file=str(restore_path))
+
+        for num in sorted(parts_by_num.keys()):
+            fname, msg = parts_by_num[num]
+            dest_part = work_dir / fname
+            await queue_manager.broadcast("status_update", {"message": f"⬇️ Downloading {fname} ({num}/{len(parts_by_num)})..."})
+            await client.download_media(msg, file=str(dest_part))
+            downloaded_paths.append(dest_part)
+
+        res = await asyncio.to_thread(_mu.join_split_parts, downloaded_paths, out_dir / base_name, restore_path)
+        shutil.rmtree(work_dir, ignore_errors=True)
+        return {"success": True, **res}
+    except HTTPException:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise
+    except Exception as e:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        logger.error(f"Download & join failed for {base_name}: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/tasks/{task_id}")
 async def get_task(task_id: int):

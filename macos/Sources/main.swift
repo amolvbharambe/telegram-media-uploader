@@ -635,8 +635,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
 
     @objc private func showAbout() {
         let info = Bundle.main.infoDictionary
-        let version = info?["CFBundleShortVersionString"] as? String ?? "1.7.3"
-        let build = info?["CFBundleVersion"] as? String ?? "10"
+        let version = info?["CFBundleShortVersionString"] as? String ?? "1.7.4"
+        let build = info?["CFBundleVersion"] as? String ?? "11"
         let alert = NSAlert()
         alert.messageText = "Telegram Media Uploader"
         alert.informativeText =
@@ -644,10 +644,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
             "Developed by Amol Vasant Bharambe (@amolvbharambe)\n" +
             "Standalone Native macOS Desktop App (Apple Silicon & Intel)\n\n" +
             "Recent Changes:\n" +
-            "• In-app End-User Guide (Help → End-User Guide… & top-bar 📖 Guide)\n" +
-            "• macOS Keychain secret storage for Bot Token & custom API Hash\n" +
-            "• Fixed strict-order deadlock at 100% + HELD (ORDER) badge & Skip Hold\n" +
-            "• Global FloodWait cooldown, adaptive RPC pacing & inline live-socket retry"
+            "• Exact audio MIME + ffprobe metadata (.flac/.wav/.ogg/.opus/.aac) & playable audio split\n" +
+            "• RESTORE_INFO.txt SHA-256 + Join Split Parts & Download-from-Telegram modal\n" +
+            "• In-app End-User Guide & macOS Keychain secret storage\n" +
+            "• Strict-order deadlock fix + global FloodWait cooldown"
         alert.alertStyle = .informational
         alert.addButton(withTitle: "OK")
         alert.addButton(withTitle: "Open Version & Tips")

@@ -503,6 +503,24 @@ class TelegramApiClient private constructor() {
         }
     }
 
+    private fun audioMimeForName(fileName: String, fallback: String): String {
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        return when (ext) {
+            "mp3" -> "audio/mpeg"
+            "m4a", "alac" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            "flac" -> "audio/flac"
+            "wav" -> "audio/wav"
+            "ogg" -> "audio/ogg"
+            "opus" -> "audio/opus"
+            "wma" -> "audio/x-ms-wma"
+            "aiff", "aif" -> "audio/aiff"
+            "ape" -> "audio/x-ape"
+            "wv" -> "audio/wavpack"
+            else -> fallback.ifBlank { "audio/mpeg" }
+        }
+    }
+
     suspend fun uploadMedia(
         context: Context,
         botToken: String,
@@ -538,10 +556,15 @@ class TelegramApiClient private constructor() {
                     else -> "document"
                 }
 
+                val effectiveMime = if (endpoint == "sendAudio") {
+                    audioMimeForName(safeUploadName, task.mimeType)
+                } else {
+                    task.mimeType
+                }
                 val progressBody = ProgressRequestBody(
                     context = context,
                     uri = uri,
-                    mimeType = task.mimeType,
+                    mimeType = effectiveMime,
                     totalBytes = task.fileSize,
                     onProgress = onProgress,
                     isAborted = isAborted

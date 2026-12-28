@@ -425,6 +425,67 @@ object FileSplitter {
         } catch (_: Exception) {}
     }
 
+    fun writeRestoreInfoForBinaryParts(
+        context: Context,
+        originalName: String,
+        binaryParts: List<SplitPartResult>
+    ): SplitPartResult {
+        val batchDir = File(context.cacheDir, "splits/info_${System.currentTimeMillis()}").apply { mkdirs() }
+        val infoName = "$originalName.RESTORE_INFO.txt"
+        val infoFile = File(batchDir, infoName)
+        val ordered = binaryParts.sortedBy { it.partIndex }
+        val joinedMd = java.security.MessageDigest.getInstance("SHA-256")
+        val partLines = mutableListOf<String>()
+        val winExpr = mutableListOf<String>()
+        var totalBytes = 0L
+        val buf = ByteArray(1024 * 1024)
+        for (part in ordered) {
+            val partMd = java.security.MessageDigest.getInstance("SHA-256")
+            var pSize = 0L
+            context.contentResolver.openInputStream(Uri.parse(part.uriString))?.use { input ->
+                var n: Int
+                while (input.read(buf).also { n = it } != -1) {
+                    partMd.update(buf, 0, n)
+                    joinedMd.update(buf, 0, n)
+                    pSize += n
+                }
+            }
+            totalBytes += pSize
+            val pHex = partMd.digest().joinToString("") { "%02x".format(it) }
+            partLines.add("PART ${"%03d".format(part.partIndex)} | ${part.fileName} | $pSize | $pHex")
+            winExpr.add("\"${part.fileName}\"")
+        }
+        val joinedHex = joinedMd.digest().joinToString("") { "%02x".format(it) }
+        val text = buildString {
+            appendLine("Telegram Media Uploader — Split Archive Restore Info")
+            appendLine("ORIGINAL_NAME: $originalName")
+            appendLine("TOTAL_PARTS: ${ordered.size}")
+            appendLine("TOTAL_BYTES: $totalBytes")
+            appendLine("JOINED_SHA256: $joinedHex")
+            appendLine()
+            appendLine("--- PARTS (ORDER | FILENAME | BYTES | SHA256) ---")
+            partLines.forEach { appendLine(it) }
+            appendLine()
+            appendLine("--- HOW TO JOIN MANUALLY (LOSSLESS) ---")
+            appendLine("macOS / Linux Terminal: cat \"$originalName.part\"* > \"$originalName\"")
+            appendLine("Windows CMD:            copy /b ${winExpr.joinToString("+")} \"$originalName\"")
+            appendLine("Or pick all parts + this file in Telegram Uploader -> Join Split Parts.")
+        }
+        infoFile.writeText(text)
+        return SplitPartResult(
+            uriString = Uri.fromFile(infoFile).toString(),
+            fileName = infoName,
+            fileSize = infoFile.length(),
+            mimeType = "text/plain",
+            mediaType = "document",
+            forceDocument = true,
+            partIndex = ordered.size + 1,
+            totalParts = ordered.size + 1,
+            isBinaryPart = false,
+            sourceName = originalName
+        )
+    }
+
     fun cleanupTaskTempCache(context: Context, uriString: String) {
         cleanupCachedSplitUri(context, uriString)
         try {
