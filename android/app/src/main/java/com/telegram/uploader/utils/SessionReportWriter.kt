@@ -17,6 +17,12 @@ data class SessionReportMeta(
 )
 
 object SessionReportWriter {
+    private fun redactSecrets(raw: String): String {
+        return raw
+            .replace(Regex("\\b\\d{6,12}:[A-Za-z0-9_-]{20,}\\b"), "[REDACTED_TOKEN]")
+            .replace(Regex("-100\\d{7,15}"), "[REDACTED_CHAT_ID]")
+    }
+
     fun makeSessionId(): String {
         val fmt = SimpleDateFormat("yyyy-MM-dd_HHmmss", Locale.US)
         return "session_${fmt.format(Date())}"
@@ -54,13 +60,14 @@ object SessionReportWriter {
 
         for (t in ordered) {
             val seq = if (t.sequenceOrder > 0) t.sequenceOrder else t.id.toInt()
+            val safeErr = redactSecrets(t.errorMessage ?: "")
             val msgStr = t.telegramMessageId?.let { " | Msg #$it" } ?: ""
-            val errStr = t.errorMessage?.takeIf { it.isNotBlank() }?.let { " | Error: $it" } ?: ""
+            val errStr = safeErr.takeIf { it.isNotBlank() }?.let { " | Error: $it" } ?: ""
             txtLines.add("#$seq [${t.status.uppercase()}] ${t.fileName} (${t.fileSize} B) | retries=${t.retryCount}$msgStr$errStr")
 
             val escName = "\"${t.fileName.replace("\"", "\"\"")}\""
             val escDest = "\"${t.chatTitle.ifBlank { t.targetChat }.replace("\"", "\"\"")}\""
-            val escErr = "\"${(t.errorMessage ?: "").replace("\"", "\"\"")}\""
+            val escErr = "\"${safeErr.replace("\"", "\"\"")}\""
             csvLines.add("$seq,${t.id},$escName,${t.fileSize},${t.status},${t.retryCount},${t.telegramMessageId ?: ""},$escDest,$escErr")
 
             jsonArr.put(
@@ -73,7 +80,7 @@ object SessionReportWriter {
                     put("retry_count", t.retryCount)
                     put("message_id", t.telegramMessageId ?: JSONObject.NULL)
                     put("target_chat", t.chatTitle.ifBlank { t.targetChat })
-                    put("error", t.errorMessage ?: "")
+                    put("error", safeErr)
                 }
             )
         }

@@ -12,6 +12,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -22,6 +23,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.work.*
 import com.telegram.uploader.data.db.AppDatabaseHelper
 import com.telegram.uploader.data.model.UploadTask
@@ -32,7 +36,9 @@ import com.telegram.uploader.ui.theme.*
 import com.telegram.uploader.utils.FileSplitter
 import com.telegram.uploader.utils.SessionReportWriter
 import com.telegram.uploader.worker.UploadWorker
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -68,13 +74,54 @@ fun QueueScreen() {
     var showCustomQos by remember { mutableStateOf(false) }
     var customQosInput by remember { mutableStateOf(if (qosMbps > 0.0) qosMbps.toString() else "") }
     var showReportsDialog by remember { mutableStateOf(false) }
+    var pendingForgetTask by remember { mutableStateOf<UploadTask?>(null) }
 
-    // Auto-refresh tasks every 1 second when active
-    LaunchedEffect(Unit) {
-        while (true) {
+    // Auto-refresh tasks every 1 second only while the app is visible (stops background CPU drain)
+    LaunchedEffect(context) {
+        val apiClient = com.telegram.uploader.network.TelegramApiClient.getInstance()
+        val owner = context as? LifecycleOwner
+        var tick = 0
+        if (owner != null) {
+            owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) {
+                    val (loadedTasks, pausedFlag) = withContext(Dispatchers.IO) {
+                        dbHelper.getAllTasks() to (dbHelper.getSetting("queue_paused", "false") == "true")
+                    }
+                    tasks = loadedTasks
+                    isQueuePaused = pausedFlag
+                    // Poll Mac Relay tasks every ~5s for live final Telegram delivery status & #msg ID
+                    if (tick % 5 == 0) {
+                        val relayed = loadedTasks.filter { it.status == "relayed" && it.relayedMacTaskId > 0L }
+                        if (relayed.isNotEmpty()) {
+                            withContext(Dispatchers.IO) {
+                                relayed.forEach { rt ->
+                                    val pollUrl = rt.relayedMacUrl.ifBlank { dbHelper.getSetting("mac_server_url", "").trim() }
+                                    if (pollUrl.isNotEmpty()) {
+                                        apiClient.pollDesktopTaskStatus(pollUrl, rt.relayedMacTaskId).onSuccess { st ->
+                                            when (st.status) {
+                                                "completed" -> {
+                                                    dbHelper.updateTaskStatus(rt.id, "completed", errorMessage = "Delivered via Mac Relay", messageId = st.messageId)
+                                                    if (rt.parentSha256.isNotBlank() && rt.splitTotalParts > 0) {
+                                                        try { dbHelper.recordSplitSetIfComplete(rt.copy(status = "completed", telegramMessageId = st.messageId)) } catch (_: Exception) {}
+                                                    }
+                                                }
+                                                "failed", "cancelled" -> {
+                                                    dbHelper.updateTaskStatus(rt.id, st.status, errorMessage = st.errorMessage ?: "Failed on Mac Relay")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    tick++
+                    delay(1000)
+                }
+            }
+        } else {
             tasks = dbHelper.getAllTasks()
             isQueuePaused = dbHelper.getSetting("queue_paused", "false") == "true"
-            delay(1000)
         }
     }
 
@@ -328,7 +375,9 @@ fun QueueScreen() {
                     if (queuedCount > 0) {
                         OutlinedButton(
                             onClick = {
+                                val toCancel = dbHelper.getAllTasks().filter { it.status == "pending" || it.status == "retrying" }
                                 val cancelled = dbHelper.cancelQueuedTasks()
+                                toCancel.forEach { FileSplitter.cleanupCachedSplitUri(context, it.uriString) }
                                 tasks = dbHelper.getAllTasks()
                                 Toast.makeText(context, "Cancelled $cancelled queued upload(s).", Toast.LENGTH_SHORT).show()
                             },
@@ -652,6 +701,9 @@ fun QueueScreen() {
                     tasks = dbHelper.getAllTasks()
                     Toast.makeText(context, "Released delivery-order hold", Toast.LENGTH_SHORT).show()
                 }
+                val onForgetAct = {
+                    pendingForgetTask = task
+                }
                 if (viewMode == "compact") {
                     CompactTaskRow(
                         task = task,
@@ -667,11 +719,50 @@ fun QueueScreen() {
                         onResume = onResumeAct,
                         onCancel = onCancelAct,
                         onRetry = onRetryAct,
-                        onSkipHold = onSkipAct
+                        onSkipHold = onSkipAct,
+                        onForget = onForgetAct
                     )
                 }
             }
         }
+    }
+
+    pendingForgetTask?.let { ft ->
+        AlertDialog(
+            onDismissRequest = { pendingForgetTask = null },
+            title = { Text("Forget Completed Record?", fontWeight = FontWeight.Bold, color = TextPrimary) },
+            text = {
+                Text(
+                    text = "Remove local completion history for \"${ft.fileName}\" so it can be re-uploaded with Auto-skip ON?\n\nThis does NOT delete the file from Telegram or your phone.",
+                    fontSize = 13.sp,
+                    color = TextSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingForgetTask = null
+                        dbHelper.forgetCompletedRecord(
+                            targetChat = ft.targetChat,
+                            fileName = ft.fileName,
+                            fileSize = ft.fileSize,
+                            messageId = ft.telegramMessageId,
+                            parentSha256 = ft.parentSha256
+                        )
+                        tasks = dbHelper.getAllTasks()
+                        Toast.makeText(context, "Forgot '${ft.fileName}' locally — re-upload allowed.", Toast.LENGTH_SHORT).show()
+                    }
+                ) {
+                    Text("Yes, Forget", color = AccentAmber, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingForgetTask = null }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            },
+            containerColor = TelegramCardBg
+        )
     }
 
     if (showReportsDialog) {
@@ -680,11 +771,17 @@ fun QueueScreen() {
             onDismissRequest = { showReportsDialog = false },
             title = { Text("📄 Upload Session Reports", color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     if (reportsList.isEmpty()) {
                         Text("No session reports generated yet.", color = TextSecondary, fontSize = 12.sp)
                     } else {
-                        reportsList.take(8).forEach { rep ->
+                        reportsList.forEach { rep ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -732,6 +829,7 @@ private fun CompactTaskRow(
     val statusColor = when (task.status) {
         "completed" -> AccentGreen
         "uploading" -> TelegramBlue
+        "relayed" -> TelegramLightBlue
         "retrying" -> AccentAmber
         "paused" -> AccentPurple
         "failed" -> AccentRed
@@ -768,9 +866,23 @@ private fun CompactTaskRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            if (!task.errorMessage.isNullOrEmpty() && task.status != "completed" && task.status != "paused") {
+                Text(
+                    text = "⚡ ${task.errorMessage}",
+                    color = AccentAmber,
+                    fontSize = 9.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
+        val compactSpeed = if (isUploading) UploadWorker.formatSpeed(UploadWorker.getLiveSpeed(task.id)?.bytesPerSecond ?: 0.0) else ""
         Text(
-            text = if (isUploading) "${task.progressPercent}%" else task.status.uppercase(),
+            text = when {
+                isUploading && compactSpeed.isNotEmpty() -> "$compactSpeed • ${task.progressPercent}%"
+                isUploading -> "${task.progressPercent}%"
+                else -> task.status.uppercase()
+            },
             color = statusColor,
             fontSize = 9.sp,
             fontWeight = FontWeight.Bold,
@@ -830,11 +942,13 @@ private fun TaskCard(
     onResume: () -> Unit,
     onCancel: () -> Unit,
     onRetry: () -> Unit,
-    onSkipHold: () -> Unit
+    onSkipHold: () -> Unit,
+    onForget: () -> Unit = {}
 ) {
     val statusColor = when (task.status) {
         "completed" -> AccentGreen
         "uploading" -> TelegramBlue
+        "relayed" -> TelegramLightBlue
         "retrying" -> AccentAmber
         "paused" -> AccentPurple
         "failed" -> AccentRed
@@ -884,11 +998,26 @@ private fun TaskCard(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        Text(
-                            text = "To: ${task.chatTitle.ifEmpty { task.targetChat }} • ${formatBytes(task.fileSize)}",
-                            color = TextSecondary,
-                            fontSize = 11.sp
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "To: ${task.chatTitle.ifEmpty { task.targetChat }}",
+                                color = TextSecondary,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            Text(
+                                text = " • ${formatBytes(task.fileSize)}",
+                                color = TextSecondary,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
                 }
 
@@ -920,18 +1049,22 @@ private fun TaskCard(
 
             Spacer(modifier = Modifier.height(6.dp))
 
-            // Progress Metrics & Actions
+            // Progress Metrics & Actions (stacked cleanly so 4 action buttons never clip)
+            val liveMetrics = if (isUploading) UploadWorker.formatSpeedAndEta(task.id) else ""
+            Text(
+                text = "${formatBytes(task.bytesUploaded)} of ${formatBytes(task.fileSize)} (${task.progressPercent}%)" +
+                    (if (liveMetrics.isNotEmpty()) " • $liveMetrics" else ""),
+                color = if (liveMetrics.isNotEmpty()) TelegramLightBlue else TextSecondary,
+                fontSize = 11.sp
+            )
+
+            Spacer(modifier = Modifier.height(4.dp))
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "${formatBytes(task.bytesUploaded)} of ${formatBytes(task.fileSize)} (${task.progressPercent}%)",
-                    color = TextSecondary,
-                    fontSize = 11.sp
-                )
-
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     if (task.status == "uploading" || task.status == "pending" || task.status == "retrying") {
                         TextButton(
@@ -979,8 +1112,16 @@ private fun TaskCard(
                             Text("Cancel", fontSize = 11.sp, color = AccentRed)
                         }
                     } else if (task.status == "completed") {
+                        val msgTag = task.telegramMessageId?.let { " • #$it" } ?: ""
+                        TextButton(
+                            onClick = onForget,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            modifier = Modifier.height(24.dp)
+                        ) {
+                            Text("↻ Forget…", fontSize = 10.sp, color = TextMuted)
+                        }
                         Text(
-                            text = "Delivered ✓",
+                            text = "Delivered ✓$msgTag",
                             color = AccentGreen,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium

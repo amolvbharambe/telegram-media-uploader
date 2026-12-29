@@ -12,12 +12,34 @@ android {
         applicationId = "com.telegram.uploader"
         minSdk = 26
         targetSdk = 35
-        versionCode = 20
-        versionName = "1.12.3"
+        versionCode = 32
+        versionName = "1.14.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
+        }
+    }
+
+    // Two APK flavors sharing com.telegram.uploader for seamless in-place upgrades:
+    // - full: All 4 modes (Native MTProto / TDLib arm64-v8a default + Bot 48 MB + Mac Relay + Local Bot API)
+    // - lite: Pure Kotlin/Java (0 native .so libs, 3 modes only, no Native MTProto)
+    flavorDimensions += "variant"
+    productFlavors {
+        create("full") {
+            dimension = "variant"
+            buildConfigField("boolean", "HAS_MTPROTO", "true")
+            buildConfigField("String", "DEFAULT_TRANSPORT", "\"native_mtproto\"")
+            buildConfigField("String", "FLAVOR_LABEL", "\"Full (arm64-v8a + TDLib)\"")
+            ndk {
+                abiFilters += listOf("arm64-v8a")
+            }
+        }
+        create("lite") {
+            dimension = "variant"
+            buildConfigField("boolean", "HAS_MTPROTO", "false")
+            buildConfigField("String", "DEFAULT_TRANSPORT", "\"bot_public\"")
+            buildConfigField("String", "FLAVOR_LABEL", "\"Lite (No Native MTProto)\"")
         }
     }
 
@@ -50,6 +72,14 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
+    }
+
+    packaging {
+        jniLibs {
+            // Keep native libs uncompressed & 16 KB page-aligned for Android 15-17 (OP15)
+            useLegacyPackaging = false
+        }
     }
 }
 

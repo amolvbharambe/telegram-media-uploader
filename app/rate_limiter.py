@@ -21,13 +21,26 @@ class GlobalRateLimiter:
         self._last_flood_at: float = 0.0
         self._last_backoff_at: float = 0.0
 
-        # Adaptive global concurrent Save*FilePart RPC cap (starts conservative at 8, backs off on FloodWait)
-        self._max_global_rpcs: int = max(2, int(max_global_rpcs))
-        self._target_rpcs: int = min(self._max_global_rpcs, 6)
+        # Adaptive global concurrent Save*FilePart RPC cap (configurable 4-24, backs off on FloodWait)
+        self._max_global_rpcs: int = max(4, min(24, int(max_global_rpcs)))
+        self._target_rpcs: int = min(self._max_global_rpcs, max(6, self._max_global_rpcs - 2))
         self._active_rpcs: int = 0
         self._clean_uploads_since_flood: int = 0
         self._rpc_cond: Optional[asyncio.Condition] = None
         self._rpc_loop = None
+
+    def set_max_global_rpcs(self, max_rpcs: int) -> int:
+        clean = max(4, min(24, int(max_rpcs or 12)))
+        self._max_global_rpcs = clean
+        # Jump smoothly upward when user increases cap; clamp down immediately when lowered
+        if self._target_rpcs > clean:
+            self._target_rpcs = clean
+        elif self._flood_wait_until <= time.monotonic():
+            self._target_rpcs = min(clean, max(self._target_rpcs, max(6, clean - 2)))
+        return clean
+
+    def get_max_global_rpcs(self) -> int:
+        return self._max_global_rpcs
 
     def _get_cond(self) -> asyncio.Condition:
         loop = asyncio.get_running_loop()
@@ -71,7 +84,7 @@ class GlobalRateLimiter:
     def record_chunk_success(self):
         """Gently restores concurrency after sustained FloodWait-free chunk uploads."""
         self._clean_uploads_since_flood += 1
-        if self._clean_uploads_since_flood >= 40 and self._target_rpcs < self._max_global_rpcs:
+        if self._clean_uploads_since_flood >= 15 and self._target_rpcs < self._max_global_rpcs:
             self._clean_uploads_since_flood = 0
             self._target_rpcs = min(self._max_global_rpcs, self._target_rpcs + 1)
 
@@ -129,4 +142,4 @@ class GlobalRateLimiter:
             await asyncio.sleep(wait_seconds)
 
 
-rate_limiter = GlobalRateLimiter(0.0, max_global_rpcs=8)
+rate_limiter = GlobalRateLimiter(0.0, max_global_rpcs=12)

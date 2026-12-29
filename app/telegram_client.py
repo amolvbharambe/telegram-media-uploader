@@ -122,7 +122,15 @@ class TelegramManager:
         async with self._lock:
             cfg = load_config()
             api_id = cfg.get("api_id") or DEFAULT_API_ID
-            api_hash = cfg.get("api_hash") or DEFAULT_API_HASH
+            api_hash = str(cfg.get("api_hash") or DEFAULT_API_HASH or "").strip()
+            if not api_id or not api_hash:
+                self._auth_cache = {
+                    "is_connected": False,
+                    "is_authorized": False,
+                    "user": None,
+                    "error": "Enter your personal api_id and api_hash from my.telegram.org in Settings."
+                }
+                return None
 
             try:
                 if self.client is None:
@@ -251,8 +259,12 @@ class TelegramManager:
             except Exception as net_err:
                 logger.warning(f"Bot token HTTP pre-check warning: {net_err}")
 
-            effective_api_id = int(api_id or DEFAULT_API_ID)
-            effective_api_hash = str(api_hash or DEFAULT_API_HASH)
+            cfg = load_config()
+            effective_api_id = api_id or cfg.get("api_id") or DEFAULT_API_ID
+            effective_api_hash = str(api_hash or cfg.get("api_hash") or DEFAULT_API_HASH or "").strip()
+            if not effective_api_id or not effective_api_hash:
+                raise ValueError("Enter your personal api_id and api_hash from my.telegram.org before signing in.")
+            effective_api_id = int(effective_api_id)
 
             if self.client:
                 try:
@@ -1063,6 +1075,7 @@ class TelegramManager:
 
             dialogs_out = merged["dialogs"]
             files_out = merged["completed_files"]
+            split_sets_out = merged.get("split_sets") or []
             migrations_out = merged["migrations"]
             hidden_out = merged["hidden_dialogs"]
             action_word = "Updated & pinned cloud sync" if uploaded else "Cloud sync already up to date"
@@ -1076,7 +1089,8 @@ class TelegramManager:
                 "hidden_count": len(hidden_out),
                 "migrations_count": len(migrations_out),
                 "completed_files_count": len(files_out),
-                "message": f"{action_word} ({len(dialogs_out)} group(s), {len(files_out)} file record(s))",
+                "split_sets_count": len(split_sets_out),
+                "message": f"{action_word} ({len(dialogs_out)} group(s), {len(files_out)} file record(s), {len(split_sets_out)} split set(s))",
             }
 
 
@@ -1141,7 +1155,19 @@ def _canonical_sync_signature(payload: Optional[Dict[str, Any]]) -> Tuple:
         for f in (payload.get("completed_files") or [])
         if str(f.get("target_chat") or "").strip() and str(f.get("file_name") or "").strip()
     ))
-    return (dialogs, hidden, migrations, files)
+    split_sets = tuple(sorted(
+        (
+            str(s.get("target_chat") or "").strip(),
+            str(s.get("parent_sha256") or "").strip().lower(),
+            str(s.get("source_name") or "").strip().lower(),
+            int(s.get("source_size") or 0),
+            int(s.get("total_parts") or 0),
+            int(s["first_message_id"]) if s.get("first_message_id") is not None else -1,
+        )
+        for s in (payload.get("split_sets") or [])
+        if str(s.get("target_chat") or "").strip() and str(s.get("parent_sha256") or "").strip()
+    ))
+    return (dialogs, hidden, migrations, files, split_sets)
 
 
 def merge_cloud_sync_payloads(
@@ -1275,12 +1301,51 @@ def merge_cloud_sync_payloads(
                 if comp_str and (not prev["completed_at"] or comp_str > prev["completed_at"]):
                     prev["completed_at"] = comp_str
 
+    # 4. Merge parent_sha256 completed split sets (backward-compatible optional list)
+    split_sets_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for src in sources:
+        for s in src.get("split_sets") or []:
+            raw_chat = str(s.get("target_chat") or "").strip()
+            phash = str(s.get("parent_sha256") or "").strip().lower()
+            sname = str(s.get("source_name") or "").strip()
+            if not raw_chat or not phash or not sname:
+                continue
+            tchat = _resolve_migration_target(raw_chat, mig_map)
+            ssize = int(s.get("source_size") or 0)
+            tparts = int(s.get("total_parts") or 0)
+            fmsg = s.get("first_message_id")
+            fmsg_val = int(fmsg) if fmsg is not None else None
+            comp_ms = _sync_ts_ms(s.get("completed_at"), 0)
+            key = (tchat, phash)
+            prev = split_sets_by_key.get(key)
+            if not prev:
+                split_sets_by_key[key] = {
+                    "target_chat": tchat,
+                    "parent_sha256": phash,
+                    "source_name": sname,
+                    "source_size": ssize,
+                    "total_parts": tparts,
+                    "first_message_id": fmsg_val,
+                    "completed_at": comp_ms,
+                }
+            else:
+                prev["source_size"] = max(prev["source_size"], ssize)
+                prev["total_parts"] = max(prev["total_parts"], tparts)
+                if prev["first_message_id"] is None and fmsg_val is not None:
+                    prev["first_message_id"] = fmsg_val
+                prev["completed_at"] = max(prev["completed_at"], comp_ms)
+
     merged_dialogs.sort(key=lambda d: (-int(d.get("updated_at") or 0), d["id"]))
     merged_hidden.sort(key=lambda h: h["id"])
     merged_migrations = sorted(mig_records.values(), key=lambda m: m["old_id"])
     merged_files = sorted(
         files_by_key.values(),
         key=lambda f: (str(f.get("completed_at") or ""), f["target_chat"], f["file_name"].lower(), f["file_size"]),
+        reverse=True,
+    )
+    merged_split_sets = sorted(
+        split_sets_by_key.values(),
+        key=lambda s: (int(s.get("completed_at") or 0), s["target_chat"], s["parent_sha256"]),
         reverse=True,
     )
 
@@ -1291,6 +1356,7 @@ def merge_cloud_sync_payloads(
         "hidden_dialogs": merged_hidden,
         "migrations": merged_migrations,
         "completed_files": merged_files,
+        "split_sets": merged_split_sets,
     }
     needs_upload = remote_missing or (_canonical_sync_signature(merged) != _canonical_sync_signature(remote_payload))
     return merged, needs_upload

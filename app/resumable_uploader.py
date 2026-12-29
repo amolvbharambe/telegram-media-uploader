@@ -54,7 +54,7 @@ class ResumableUploader:
         self.pause_event = pause_event
         self.shutdown_event = shutdown_event
         self.max_concurrent = max(1, int(max_concurrent))
-        self.parallel_sockets = max(1, min(4, int(parallel_sockets)))
+        self.parallel_sockets = max(1, min(8, int(parallel_sockets)))
         self.include_filename_in_caption = bool(include_filename_in_caption)
         self.before_send_gate = before_send_gate
         self.active_socket_count = 1
@@ -463,7 +463,7 @@ class ResumableUploader:
         self.active_socket_count = len(senders)
 
         # Keep every open parallel socket busy even if max_concurrent_chunks < active_socket_count
-        worker_count = max(1, min(max(self.max_concurrent, len(senders)), len(part_indices), 12))
+        worker_count = max(1, min(max(self.max_concurrent, len(senders)), len(part_indices), 24))
         logger.info(
             f"Task {self.task_id}: Uploading {len(part_indices)} part(s) across "
             f"{len(senders)} MTProto socket(s) ({worker_count} worker(s))."

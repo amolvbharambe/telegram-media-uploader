@@ -14,6 +14,7 @@ import com.telegram.uploader.data.db.CloudDialogRecord
 import com.telegram.uploader.data.db.CloudHiddenRecord
 import com.telegram.uploader.data.db.CloudMigrationRecord
 import com.telegram.uploader.data.db.CloudSyncSnapshot
+import com.telegram.uploader.data.db.CompletedSplitSetRecord
 import com.telegram.uploader.data.db.KnownFileSignature
 import com.telegram.uploader.data.model.TelegramDialog
 import com.telegram.uploader.data.model.UploadTask
@@ -51,7 +52,14 @@ data class DesktopSyncResult(
     val normalizedBaseUrl: String,
     val dialogs: List<TelegramDialog>,
     val completedFiles: List<KnownFileSignature>,
-    val migrations: Map<String, String> = emptyMap()
+    val migrations: Map<String, String> = emptyMap(),
+    val splitSets: List<CompletedSplitSetRecord> = emptyList()
+)
+
+data class DesktopTaskPollResult(
+    val status: String,
+    val messageId: Long?,
+    val errorMessage: String?
 )
 
 data class CloudSyncResult(
@@ -142,9 +150,14 @@ class TelegramApiClient private constructor() {
 
     private val httpClient = OkHttpClient.Builder()
         .dns(ipv4FirstDns)
+        .connectionPool(okhttp3.ConnectionPool(8, 5, TimeUnit.MINUTES))
+        .dispatcher(okhttp3.Dispatcher().apply {
+            maxRequests = 12
+            maxRequestsPerHost = 6
+        })
         .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(180, TimeUnit.SECONDS)
-        .writeTimeout(90, TimeUnit.SECONDS)
+        .readTimeout(240, TimeUnit.SECONDS)
+        .writeTimeout(180, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
@@ -165,7 +178,7 @@ class TelegramApiClient private constructor() {
 
     companion object {
         private const val TAG = "TelegramApiClient"
-        private const val BASE_URL = "https://api.telegram.org/bot"
+        const val BASE_URL = "https://api.telegram.org/bot"
 
         @Volatile
         private var instance: TelegramApiClient? = null
@@ -173,6 +186,67 @@ class TelegramApiClient private constructor() {
         fun getInstance(): TelegramApiClient {
             return instance ?: synchronized(this) {
                 instance ?: TelegramApiClient().also { instance = it }
+            }
+        }
+
+        /**
+         * Allows plain HTTP strictly for private LAN (RFC1918), Tailscale CGNAT (100.64/10),
+         * localhost, and .local Bonjour names; upgrades public hosts to HTTPS.
+         */
+        fun isAllowedCleartextHost(host: String): Boolean {
+            val h = host.trim().lowercase().trim('[', ']')
+            if (h.isEmpty()) return false
+            if (h == "localhost" || h == "::1" || h.endsWith(".local")) return true
+            val parts = h.split(".")
+            if (parts.size == 4) {
+                val nums = parts.map { it.toIntOrNull() }
+                if (nums.all { it != null && it in 0..255 }) {
+                    val a = nums[0]!!
+                    val b = nums[1]!!
+                    return a == 127 || a == 10 || (a == 192 && b == 168) ||
+                        (a == 172 && b in 16..31) || (a == 100 && b in 64..127)
+                }
+            }
+            return false
+        }
+
+        fun enforceLanCleartextPolicy(rawUrl: String): String {
+            val clean = rawUrl.trim().trimEnd('/')
+            if (clean.isEmpty()) return clean
+            val hasHttp = clean.startsWith("http://", true)
+            val hasHttps = clean.startsWith("https://", true)
+            if (hasHttps) return clean
+            val candidate = if (hasHttp) clean else "http://$clean"
+            val host = try {
+                java.net.URI(candidate).host.orEmpty()
+            } catch (_: Exception) {
+                ""
+            }
+            return if (isAllowedCleartextHost(host)) {
+                candidate
+            } else if (hasHttp) {
+                clean.replaceFirst(Regex("^http://", RegexOption.IGNORE_CASE), "https://")
+            } else {
+                "https://$clean"
+            }
+        }
+
+        fun getEffectiveBotApiBase(db: AppDatabaseHelper): String {
+            val mode = db.getSetting("upload_transport_mode", "bot_public")
+            if (mode == "bot_local_server") {
+                val custom = db.getSetting("local_bot_api_url", "").trim().trimEnd('/')
+                if (custom.isNotEmpty()) {
+                    val withScheme = enforceLanCleartextPolicy(custom)
+                    return if (withScheme.endsWith("/bot", ignoreCase = true)) withScheme else "$withScheme/bot"
+                }
+            }
+            return BASE_URL
+        }
+
+        fun getEffectiveUploadMaxBytes(db: AppDatabaseHelper): Long {
+            return when (db.getSetting("upload_transport_mode", com.telegram.uploader.BuildConfig.DEFAULT_TRANSPORT)) {
+                "native_mtproto", "bot_local_server", "mac_relay" -> 1900L * 1024L * 1024L
+                else -> 48L * 1024L * 1024L
             }
         }
     }
@@ -521,13 +595,135 @@ class TelegramApiClient private constructor() {
         }
     }
 
+    suspend fun sendTextMessage(
+        botToken: String,
+        chatId: String,
+        text: String,
+        apiBaseUrl: String = BASE_URL
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        val token = normalizeToken(botToken)
+        val cleanChat = chatId.trim()
+        if (token.isEmpty() || cleanChat.isEmpty()) {
+            return@withContext Result.failure(IOException("Bot token and notification chat ID are required"))
+        }
+        try {
+            val safeText = text.replace(Regex("\\b\\d{6,12}:[A-Za-z0-9_-]{20,}\\b"), "[REDACTED_TOKEN]")
+                .take(3900)
+            val payload = JSONObject()
+                .put("chat_id", cleanChat)
+                .put("text", safeText)
+                .put("disable_web_page_preview", true)
+                .toString()
+            val req = Request.Builder()
+                .url("$apiBaseUrl$token/sendMessage")
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            fastHttpClient.newCall(req).execute().use { response ->
+                val body = response.body?.string() ?: "{}"
+                val json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
+                if (response.isSuccessful && json.optBoolean("ok", false)) {
+                    Result.success(json.optJSONObject("result")?.optLong("message_id", 0L) ?: 0L)
+                } else {
+                    Result.failure(IOException(json.optString("description", "HTTP ${response.code}")))
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(formatError(e))
+        }
+    }
+
+    suspend fun pollDesktopTaskStatus(serverUrl: String, taskId: Long): Result<DesktopTaskPollResult> = withContext(Dispatchers.IO) {
+        if (serverUrl.isBlank() || taskId <= 0L) {
+            return@withContext Result.failure(IOException("Missing Mac URL or task ID"))
+        }
+        try {
+            val base = normalizeDesktopUrl(serverUrl)
+            val req = Request.Builder().url("$base/api/tasks/$taskId").get().build()
+            fastHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(IOException("HTTP ${resp.code}"))
+                }
+                val json = JSONObject(resp.body?.string() ?: "{}")
+                val taskObj = json.optJSONObject("task") ?: return@withContext Result.failure(IOException("Missing task payload"))
+                val status = taskObj.optString("status", "")
+                val msgId = if (taskObj.isNull("message_id")) null else taskObj.optLong("message_id").takeIf { it > 0L }
+                val err = if (taskObj.isNull("error_message")) null else taskObj.optString("error_message").takeIf { it.isNotBlank() }
+                Result.success(DesktopTaskPollResult(status, msgId, err))
+            }
+        } catch (e: Exception) {
+            Result.failure(formatError(e))
+        }
+    }
+
+    suspend fun relayFileToDesktopServer(
+        context: Context,
+        serverUrl: String,
+        task: UploadTask,
+        onProgress: (bytesUploaded: Long, totalBytes: Long) -> Unit,
+        onCallCreated: ((okhttp3.Call) -> Unit)? = null,
+        isAborted: (() -> Boolean)? = null
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        val raw = serverUrl.trim().trimEnd('/')
+        if (raw.isEmpty()) {
+            return@withContext Result.failure(IOException("Mac Uploader URL is empty — set it in Settings or enable Wi-Fi auto-discovery."))
+        }
+        try {
+            val base = normalizeDesktopUrl(raw)
+            val uri = Uri.parse(task.uriString)
+            val safeName = ensureFileExtension(task.fileName, task.mimeType)
+            val qs = buildString {
+                append("file_name=").append(URLEncoder.encode(safeName, "UTF-8"))
+                append("&file_size=").append(task.fileSize)
+                append("&target_chat=").append(URLEncoder.encode(task.targetChat, "UTF-8"))
+                if (task.chatTitle.isNotBlank()) append("&chat_title=").append(URLEncoder.encode(task.chatTitle, "UTF-8"))
+                if (task.caption.isNotBlank()) append("&caption=").append(URLEncoder.encode(task.caption, "UTF-8"))
+                append("&media_type=").append(URLEncoder.encode(task.mediaType, "UTF-8"))
+                append("&force_document=").append(task.forceDocument)
+                append("&skip_duplicates=true")
+                append("&auto_split=true")
+                append("&split_size_mb=1900")
+                if (task.sessionId.isNotBlank()) append("&session_id=").append(URLEncoder.encode(task.sessionId, "UTF-8"))
+                append("&sequence_order=").append(task.sequenceOrder)
+            }
+            val body = ProgressRequestBody(
+                context = context,
+                uri = uri,
+                mimeType = "application/octet-stream",
+                totalBytes = task.fileSize,
+                onProgress = onProgress,
+                isAborted = isAborted
+            )
+            val req = Request.Builder()
+                .url("$base/api/upload-stream?$qs")
+                .post(body)
+                .build()
+            val call = httpClient.newCall(req)
+            onCallCreated?.invoke(call)
+            call.execute().use { resp ->
+                val respBody = resp.body?.string() ?: "{}"
+                val json = try { JSONObject(respBody) } catch (_: Exception) { JSONObject() }
+                if (!resp.isSuccessful) {
+                    val detail = json.optString("detail", "Mac Relay failed: HTTP ${resp.code}")
+                    return@withContext Result.failure(IOException(detail))
+                }
+                val macTaskId = json.optLong("task_id", 0L)
+                Result.success(macTaskId)
+            }
+        } catch (se: SecurityException) {
+            Result.failure(IOException("Media access expired — please re-pick and upload.", se))
+        } catch (e: Exception) {
+            Result.failure(formatError(e))
+        }
+    }
+
     suspend fun uploadMedia(
         context: Context,
         botToken: String,
         task: UploadTask,
         onProgress: (bytesUploaded: Long, totalBytes: Long) -> Unit,
         onCallCreated: ((okhttp3.Call) -> Unit)? = null,
-        isAborted: (() -> Boolean)? = null
+        isAborted: (() -> Boolean)? = null,
+        apiBaseUrl: String = BASE_URL
     ): Result<Long> = withContext(Dispatchers.IO) {
         val token = normalizeToken(botToken)
         try {
@@ -578,7 +774,7 @@ class TelegramApiClient private constructor() {
                     .getInstance(context)
                     .getSetting("include_filename_in_caption", "true") == "true"
                 val rawCaption = task.caption.trim()
-                val finalCaption = if (includeFilename && task.fileName.isNotBlank()) {
+                val rawFinalCaption = if (includeFilename && task.fileName.isNotBlank()) {
                     when {
                         rawCaption.isEmpty() -> task.fileName
                         !rawCaption.contains(task.fileName) -> "$rawCaption\n📎 ${task.fileName}"
@@ -586,6 +782,12 @@ class TelegramApiClient private constructor() {
                     }
                 } else {
                     rawCaption
+                }
+                // Telegram Bot API caps media captions at 1024 characters
+                val finalCaption = if (rawFinalCaption.length > 1024) {
+                    rawFinalCaption.take(1021) + "..."
+                } else {
+                    rawFinalCaption
                 }
                 if (finalCaption.isNotEmpty()) {
                     multipartBuilder.addFormDataPart("caption", finalCaption)
@@ -609,7 +811,7 @@ class TelegramApiClient private constructor() {
                     return@withContext Result.failure(IOException("Upload paused by user"))
                 }
                 val request = Request.Builder()
-                    .url("$BASE_URL$token/$activeEndpoint")
+                    .url("$apiBaseUrl$token/$activeEndpoint")
                     .post(buildMultipart(activeChatId, activeEndpoint))
                     .build()
 
@@ -675,12 +877,7 @@ class TelegramApiClient private constructor() {
     }
 
     private fun normalizeDesktopUrl(serverUrl: String): String {
-        val raw = serverUrl.trim().trimEnd('/')
-        val withScheme = if (raw.startsWith("http://", true) || raw.startsWith("https://", true)) {
-            raw
-        } else {
-            "http://$raw"
-        }
+        val withScheme = enforceLanCleartextPolicy(serverUrl)
         val parsed = Uri.parse(withScheme)
         return if (
             parsed.scheme.equals("http", ignoreCase = true) &&
@@ -748,11 +945,35 @@ class TelegramApiClient private constructor() {
             }
         }
 
+        val splitSets = mutableListOf<CompletedSplitSetRecord>()
+        val sArr = json.optJSONArray("split_sets")
+        if (sArr != null) {
+            for (i in 0 until sArr.length()) {
+                val obj = sArr.optJSONObject(i) ?: continue
+                val chat = obj.optString("target_chat", "").trim()
+                val hash = obj.optString("parent_sha256", "").trim().lowercase()
+                val sName = obj.optString("source_name", "").trim()
+                if (chat.isEmpty() || hash.isEmpty() || sName.isEmpty()) continue
+                splitSets.add(
+                    CompletedSplitSetRecord(
+                        targetChat = chat,
+                        parentSha256 = hash,
+                        sourceName = sName,
+                        sourceSize = obj.optLong("source_size", 0L),
+                        totalParts = obj.optInt("total_parts", 0),
+                        firstMessageId = if (obj.isNull("first_message_id")) null else obj.optLong("first_message_id"),
+                        completedAt = normalizeSyncTsMs(obj.opt("completed_at"))
+                    )
+                )
+            }
+        }
+
         return DesktopSyncResult(
             normalizedBaseUrl = normalizedBase,
             dialogs = dialogs,
             completedFiles = completedFiles,
-            migrations = migrationsMap
+            migrations = migrationsMap,
+            splitSets = splitSets
         )
     }
 
@@ -839,7 +1060,8 @@ class TelegramApiClient private constructor() {
 
     suspend fun syncWithDesktopServer(
         serverUrl: String,
-        localDialogs: List<TelegramDialog> = emptyList()
+        localDialogs: List<TelegramDialog> = emptyList(),
+        localSplitSets: List<CompletedSplitSetRecord> = emptyList()
     ): Result<DesktopSyncResult> = withContext(Dispatchers.IO) {
         val raw = serverUrl.trim().trimEnd('/')
         if (raw.isEmpty()) {
@@ -852,7 +1074,7 @@ class TelegramApiClient private constructor() {
                 .readTimeout(6, TimeUnit.SECONDS)
                 .build()
 
-            val request = if (localDialogs.isEmpty()) {
+            val request = if (localDialogs.isEmpty() && localSplitSets.isEmpty()) {
                 Request.Builder()
                     .url("$normalizedBase/api/mobile/sync")
                     .get()
@@ -868,7 +1090,24 @@ class TelegramApiClient private constructor() {
                         }
                     )
                 }
-                val payload = JSONObject().put("dialogs", arr).toString()
+                val sArr = JSONArray()
+                localSplitSets.forEach { s ->
+                    sArr.put(
+                        JSONObject().apply {
+                            put("target_chat", s.targetChat)
+                            put("parent_sha256", s.parentSha256)
+                            put("source_name", s.sourceName)
+                            put("source_size", s.sourceSize)
+                            put("total_parts", s.totalParts)
+                            if (s.firstMessageId != null) put("first_message_id", s.firstMessageId) else put("first_message_id", JSONObject.NULL)
+                            put("completed_at", s.completedAt)
+                        }
+                    )
+                }
+                val payload = JSONObject()
+                    .put("dialogs", arr)
+                    .put("split_sets", sArr)
+                    .toString()
                 val body = payload.toRequestBody("application/json; charset=utf-8".toMediaType())
                 Request.Builder()
                     .url("$normalizedBase/api/dialogs/sync")
@@ -983,7 +1222,30 @@ class TelegramApiClient private constructor() {
             }
         }
 
-        return CloudSyncSnapshot(dialogs, hidden, migrations, files)
+        val splitSets = mutableListOf<CompletedSplitSetRecord>()
+        val sArr = json.optJSONArray("split_sets")
+        if (sArr != null) {
+            for (i in 0 until sArr.length()) {
+                val obj = sArr.optJSONObject(i) ?: continue
+                val chat = obj.optString("target_chat", "").trim()
+                val hash = obj.optString("parent_sha256", "").trim().lowercase()
+                val sName = obj.optString("source_name", "").trim()
+                if (chat.isEmpty() || hash.isEmpty() || sName.isEmpty()) continue
+                splitSets.add(
+                    CompletedSplitSetRecord(
+                        targetChat = chat,
+                        parentSha256 = hash,
+                        sourceName = sName,
+                        sourceSize = obj.optLong("source_size", 0L),
+                        totalParts = obj.optInt("total_parts", 0),
+                        firstMessageId = if (obj.isNull("first_message_id")) null else obj.optLong("first_message_id"),
+                        completedAt = normalizeSyncTsMs(obj.opt("completed_at"))
+                    )
+                )
+            }
+        }
+
+        return CloudSyncSnapshot(dialogs, hidden, migrations, files, splitSets)
     }
 
     private fun canonicalCloudSignature(snap: CloudSyncSnapshot?): String {
@@ -1004,7 +1266,11 @@ class TelegramApiClient private constructor() {
             .map { "${it.targetChat}|${it.fileName.lowercase()}|${it.fileSize}|${it.originalFileSize ?: -1}|${it.messageId ?: -1}" }
             .sorted()
             .joinToString(";")
-        return "$dPart##$hPart##$mPart##$fPart"
+        val sPart = snap.splitSets
+            .map { "${it.targetChat}|${it.parentSha256.lowercase()}|${it.sourceName.lowercase()}|${it.sourceSize}|${it.totalParts}|${it.firstMessageId ?: -1}" }
+            .sorted()
+            .joinToString(";")
+        return "$dPart##$hPart##$mPart##$fPart##$sPart"
     }
 
     private fun mergeCloudSnapshots(
@@ -1113,6 +1379,29 @@ class TelegramApiClient private constructor() {
             }
         }
 
+        val splitByKey = linkedMapOf<Pair<String, String>, CompletedSplitSetRecord>()
+        for (src in sources) {
+            for (s in src.splitSets) {
+                val rawChat = s.targetChat.trim()
+                val hash = s.parentSha256.trim().lowercase()
+                val sName = s.sourceName.trim()
+                if (rawChat.isEmpty() || hash.isEmpty() || sName.isEmpty()) continue
+                val chat = resolveMigrationTarget(rawChat, migMap)
+                val key = chat to hash
+                val prev = splitByKey[key]
+                if (prev == null) {
+                    splitByKey[key] = s.copy(targetChat = chat, parentSha256 = hash, sourceName = sName)
+                } else {
+                    splitByKey[key] = prev.copy(
+                        sourceSize = maxOf(prev.sourceSize, s.sourceSize),
+                        totalParts = maxOf(prev.totalParts, s.totalParts),
+                        firstMessageId = prev.firstMessageId ?: s.firstMessageId,
+                        completedAt = maxOf(prev.completedAt, s.completedAt)
+                    )
+                }
+            }
+        }
+
         val merged = CloudSyncSnapshot(
             dialogs = mergedDialogs.sortedWith(compareByDescending<CloudDialogRecord> { it.updatedAt }.thenBy { it.id }),
             hiddenDialogs = mergedHidden.sortedBy { it.id },
@@ -1121,6 +1410,10 @@ class TelegramApiClient private constructor() {
                 compareByDescending<CloudCompletedFileRecord> { it.completedAt ?: "" }
                     .thenByDescending { it.targetChat }
                     .thenBy { it.fileName.lowercase() }
+            ),
+            splitSets = splitByKey.values.sortedWith(
+                compareByDescending<CompletedSplitSetRecord> { it.completedAt }
+                    .thenBy { it.targetChat }
             )
         )
         val needsUpload = remoteMissing || (canonicalCloudSignature(merged) != canonicalCloudSignature(remote))
@@ -1169,6 +1462,19 @@ class TelegramApiClient private constructor() {
                         put("target_chat", f.targetChat)
                         if (f.messageId != null) put("message_id", f.messageId) else put("message_id", JSONObject.NULL)
                         if (f.completedAt != null) put("completed_at", f.completedAt) else put("completed_at", JSONObject.NULL)
+                    })
+                }
+            })
+            put("split_sets", JSONArray().apply {
+                snapshot.splitSets.forEach { s ->
+                    put(JSONObject().apply {
+                        put("target_chat", s.targetChat)
+                        put("parent_sha256", s.parentSha256)
+                        put("source_name", s.sourceName)
+                        put("source_size", s.sourceSize)
+                        put("total_parts", s.totalParts)
+                        if (s.firstMessageId != null) put("first_message_id", s.firstMessageId) else put("first_message_id", JSONObject.NULL)
+                        put("completed_at", s.completedAt)
                     })
                 }
             })

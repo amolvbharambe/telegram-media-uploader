@@ -97,6 +97,14 @@ async def _create_tables(conn: aiosqlite.Connection):
         await conn.execute("ALTER TABLE tasks ADD COLUMN sequence_order INTEGER DEFAULT 0;")
     if "skip_order_hold" not in task_cols:
         await conn.execute("ALTER TABLE tasks ADD COLUMN skip_order_hold INTEGER DEFAULT 0;")
+    if "parent_sha256" not in task_cols:
+        await conn.execute("ALTER TABLE tasks ADD COLUMN parent_sha256 TEXT DEFAULT '';")
+    if "split_total_parts" not in task_cols:
+        await conn.execute("ALTER TABLE tasks ADD COLUMN split_total_parts INTEGER DEFAULT 0;")
+    if "source_name" not in task_cols:
+        await conn.execute("ALTER TABLE tasks ADD COLUMN source_name TEXT DEFAULT '';")
+    if "source_size" not in task_cols:
+        await conn.execute("ALTER TABLE tasks ADD COLUMN source_size INTEGER DEFAULT 0;")
     cursor = await conn.execute("PRAGMA table_info(known_dialogs);")
     cols = {row["name"] for row in await cursor.fetchall()}
     if "migrated_to" not in cols:
@@ -105,6 +113,31 @@ async def _create_tables(conn: aiosqlite.Connection):
         await conn.execute("ALTER TABLE known_dialogs ADD COLUMN hidden INTEGER DEFAULT 0;")
     await conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);")
     await conn.execute("CREATE INDEX IF NOT EXISTS idx_task_parts_task ON task_parts(task_id);")
+    await conn.execute("""
+        CREATE TABLE IF NOT EXISTS notifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_type TEXT NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            level TEXT DEFAULT 'info',
+            telegram_sent INTEGER DEFAULT 0,
+            is_read INTEGER DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+    """)
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_notifications_read ON notifications(is_read);")
+    await conn.execute("""
+        CREATE TABLE IF NOT EXISTS completed_split_sets (
+            target_chat TEXT NOT NULL,
+            parent_sha256 TEXT NOT NULL,
+            source_name TEXT NOT NULL,
+            source_size INTEGER NOT NULL,
+            total_parts INTEGER NOT NULL,
+            first_message_id INTEGER,
+            completed_at INTEGER NOT NULL,
+            PRIMARY KEY (target_chat, parent_sha256)
+        );
+    """)
     await conn.commit()
 
 async def init_db():
@@ -839,6 +872,7 @@ async def get_cloud_sync_snapshot() -> Dict[str, Any]:
                     "updated_at": ts_ms,
                 })
     completed_files = await get_completed_signatures_for_sync()
+    split_sets = await get_completed_split_sets_for_sync()
     return {
         "version": 1,
         "updated_at": int(time.time() * 1000),
@@ -846,7 +880,63 @@ async def get_cloud_sync_snapshot() -> Dict[str, Any]:
         "hidden_dialogs": hidden_dialogs,
         "migrations": migrations,
         "completed_files": completed_files,
+        "split_sets": split_sets,
     }
+
+
+async def get_completed_split_sets_for_sync() -> List[Dict[str, Any]]:
+    """Returns secret-free parent_sha256 split-set records for cross-platform duplicate tracking."""
+    async with get_connection() as conn:
+        cursor = await conn.execute("""
+            SELECT COALESCE(NULLIF(k.migrated_to, ''), s.target_chat) AS target_chat,
+                   s.parent_sha256, s.source_name, s.source_size, s.total_parts,
+                   s.first_message_id, s.completed_at
+            FROM completed_split_sets s
+            LEFT JOIN known_dialogs k ON k.id = s.target_chat
+            ORDER BY s.completed_at DESC
+        """)
+        rows = []
+        for r in await cursor.fetchall():
+            rows.append({
+                "target_chat": str(r["target_chat"] or "").strip(),
+                "parent_sha256": str(r["parent_sha256"] or "").strip().lower(),
+                "source_name": str(r["source_name"] or "").strip(),
+                "source_size": int(r["source_size"] or 0),
+                "total_parts": int(r["total_parts"] or 0),
+                "first_message_id": int(r["first_message_id"]) if r["first_message_id"] is not None else None,
+                "completed_at": int(r["completed_at"] or 0),
+            })
+        return rows
+
+
+async def upsert_completed_split_sets(items: List[Dict[str, Any]]) -> None:
+    if not items:
+        return
+    now_ms = int(time.time() * 1000)
+    async with get_connection() as conn:
+        for s in items:
+            tchat = str(s.get("target_chat") or "").strip()
+            phash = str(s.get("parent_sha256") or "").strip().lower()
+            sname = str(s.get("source_name") or "").strip()
+            if not tchat or not phash or not sname:
+                continue
+            ssize = int(s.get("source_size") or 0)
+            tparts = int(s.get("total_parts") or 0)
+            fmsg = s.get("first_message_id")
+            fmsg_val = int(fmsg) if fmsg is not None else None
+            comp_ms = normalize_sync_ts_ms(s.get("completed_at"), now_ms)
+            await conn.execute("""
+                INSERT INTO completed_split_sets (
+                    target_chat, parent_sha256, source_name, source_size, total_parts, first_message_id, completed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(target_chat, parent_sha256) DO UPDATE SET
+                    source_name = CASE WHEN excluded.source_name != '' THEN excluded.source_name ELSE completed_split_sets.source_name END,
+                    source_size = MAX(completed_split_sets.source_size, excluded.source_size),
+                    total_parts = MAX(completed_split_sets.total_parts, excluded.total_parts),
+                    first_message_id = COALESCE(completed_split_sets.first_message_id, excluded.first_message_id),
+                    completed_at = MAX(completed_split_sets.completed_at, excluded.completed_at)
+            """, (tchat, phash, sname, ssize, tparts, fmsg_val, comp_ms))
+        await conn.commit()
 
 
 async def apply_cloud_sync_snapshot(merged: Dict[str, Any]) -> None:
@@ -925,4 +1015,290 @@ async def apply_cloud_sync_snapshot(merged: Dict[str, Any]) -> None:
                     synced_at = excluded.synced_at
             """, (tchat, fname, fsize, orig_val, msg_val, comp_str, now_sec))
 
+        for s in merged.get("split_sets", []):
+            tchat = str(s.get("target_chat") or "").strip()
+            phash = str(s.get("parent_sha256") or "").strip().lower()
+            sname = str(s.get("source_name") or "").strip()
+            if not tchat or not phash or not sname:
+                continue
+            ssize = int(s.get("source_size") or 0)
+            tparts = int(s.get("total_parts") or 0)
+            fmsg = s.get("first_message_id")
+            fmsg_val = int(fmsg) if fmsg is not None else None
+            comp_ms = normalize_sync_ts_ms(s.get("completed_at"), int(now_sec * 1000))
+            await conn.execute("""
+                INSERT INTO completed_split_sets (
+                    target_chat, parent_sha256, source_name, source_size, total_parts, first_message_id, completed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(target_chat, parent_sha256) DO UPDATE SET
+                    source_name = CASE WHEN excluded.source_name != '' THEN excluded.source_name ELSE completed_split_sets.source_name END,
+                    source_size = MAX(completed_split_sets.source_size, excluded.source_size),
+                    total_parts = MAX(completed_split_sets.total_parts, excluded.total_parts),
+                    first_message_id = COALESCE(completed_split_sets.first_message_id, excluded.first_message_id),
+                    completed_at = MAX(completed_split_sets.completed_at, excluded.completed_at)
+            """, (tchat, phash, sname, ssize, tparts, fmsg_val, comp_ms))
+
         await conn.commit()
+
+
+async def add_notification(
+    event_type: str,
+    title: str,
+    body: str,
+    level: str = "info",
+    telegram_sent: bool = False,
+) -> Dict[str, Any]:
+    """Stores a redacted notification entry and keeps the latest 500 items."""
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    async with get_connection() as conn:
+        cursor = await conn.execute(
+            """
+            INSERT INTO notifications (event_type, title, body, level, telegram_sent, is_read, created_at)
+            VALUES (?, ?, ?, ?, ?, 0, ?)
+            """,
+            (event_type, title, body, level, 1 if telegram_sent else 0, now),
+        )
+        nid = cursor.lastrowid
+        await conn.execute(
+            """
+            DELETE FROM notifications
+            WHERE id NOT IN (SELECT id FROM notifications ORDER BY id DESC LIMIT 500)
+            """
+        )
+        await conn.commit()
+    return {
+        "id": nid,
+        "event_type": event_type,
+        "title": title,
+        "body": body,
+        "level": level,
+        "telegram_sent": bool(telegram_sent),
+        "is_read": False,
+        "created_at": now,
+    }
+
+
+async def list_notifications(limit: int = 100, unread_only: bool = False) -> List[Dict[str, Any]]:
+    safe_limit = max(1, min(500, int(limit or 100)))
+    async with get_connection() as conn:
+        if unread_only:
+            cursor = await conn.execute(
+                "SELECT * FROM notifications WHERE is_read = 0 ORDER BY id DESC LIMIT ?",
+                (safe_limit,),
+            )
+        else:
+            cursor = await conn.execute(
+                "SELECT * FROM notifications ORDER BY id DESC LIMIT ?",
+                (safe_limit,),
+            )
+        rows = await cursor.fetchall()
+        out = []
+        for r in rows:
+            item = dict(r)
+            item["telegram_sent"] = bool(item.get("telegram_sent"))
+            item["is_read"] = bool(item.get("is_read"))
+            out.append(item)
+        return out
+
+
+async def count_unread_notifications() -> int:
+    async with get_connection() as conn:
+        cursor = await conn.execute("SELECT COUNT(*) FROM notifications WHERE is_read = 0")
+        row = await cursor.fetchone()
+        return int(row[0] or 0) if row else 0
+
+
+async def mark_all_notifications_read() -> int:
+    async with get_connection() as conn:
+        cursor = await conn.execute("UPDATE notifications SET is_read = 1 WHERE is_read = 0")
+        await conn.commit()
+        return cursor.rowcount
+
+
+async def clear_notifications() -> int:
+    async with get_connection() as conn:
+        cursor = await conn.execute("DELETE FROM notifications")
+        await conn.commit()
+        return cursor.rowcount
+
+
+def _db_files_total_bytes() -> int:
+    total = 0
+    for suffix in ("", "-wal", "-shm"):
+        fp = Path(str(DB_PATH) + suffix)
+        if fp.exists() and fp.is_file():
+            try:
+                total += fp.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+async def vacuum_db() -> Dict[str, int]:
+    """Checkpoints WAL and runs SQLite VACUUM in autocommit mode to reclaim unused DB pages safely."""
+    before = _db_files_total_bytes()
+    async with aiosqlite.connect(DB_PATH, isolation_level=None) as conn:
+        async with conn.execute("PRAGMA wal_checkpoint(TRUNCATE);") as cur:
+            await cur.fetchall()
+        await conn.execute("VACUUM;")
+    after = _db_files_total_bytes()
+    return {"before_bytes": before, "after_bytes": after, "freed_bytes": max(0, before - after)}
+
+
+async def attach_split_set_metadata(
+    task_ids: List[int],
+    parent_sha256: str,
+    split_total_parts: int,
+    source_name: str,
+    source_size: int,
+) -> None:
+    """Tags queued binary split part tasks with parent SHA-256 so completion records a cross-platform split set."""
+    clean_ids = [int(i) for i in task_ids if i]
+    phash = str(parent_sha256 or "").strip().lower()
+    if not clean_ids or not phash or int(split_total_parts or 0) <= 0:
+        return
+    placeholders = ",".join("?" for _ in clean_ids)
+    async with get_connection() as conn:
+        await conn.execute(
+            f"""
+            UPDATE tasks
+            SET parent_sha256 = ?, split_total_parts = ?, source_name = ?, source_size = ?
+            WHERE id IN ({placeholders})
+            """,
+            (phash, int(split_total_parts), str(source_name or "").strip(), int(source_size or 0), *clean_ids),
+        )
+        await conn.commit()
+
+
+async def record_split_set_if_complete(completed_task: Optional[Dict[str, Any]]) -> bool:
+    """Records a parent_sha256 row in completed_split_sets once all binary parts for that set finish."""
+    if not completed_task:
+        return False
+    phash = str(completed_task.get("parent_sha256") or "").strip().lower()
+    tchat = str(completed_task.get("target_chat") or "").strip()
+    required = int(completed_task.get("split_total_parts") or 0)
+    if not phash or not tchat or required <= 0:
+        return False
+    async with get_connection() as conn:
+        cur = await conn.execute(
+            """
+            SELECT file_name, file_size, message_id, source_name, source_size, split_total_parts
+            FROM tasks
+            WHERE target_chat = ? AND LOWER(parent_sha256) = ? AND status = 'completed' AND split_total_parts > 0
+            ORDER BY id ASC
+            """,
+            (tchat, phash),
+        )
+        rows = await cur.fetchall()
+        completed_by_name: Dict[str, Any] = {}
+        src_name = str(completed_task.get("source_name") or "").strip()
+        src_size = int(completed_task.get("source_size") or 0)
+        for r in rows:
+            fname = str(r["file_name"] or "").strip()
+            if not fname or fname.lower().endswith(".restore_info.txt"):
+                continue
+            tot = int(r["split_total_parts"] or 0)
+            if tot > required:
+                required = tot
+            if not src_name and r["source_name"]:
+                src_name = str(r["source_name"]).strip()
+            if src_size <= 0 and r["source_size"]:
+                src_size = int(r["source_size"])
+            key = fname.lower()
+            msg_id = int(r["message_id"]) if r["message_id"] is not None else None
+            if key not in completed_by_name or (completed_by_name[key][1] is None and msg_id is not None):
+                completed_by_name[key] = (int(r["file_size"] or 0), msg_id)
+
+        if len(completed_by_name) < required:
+            return False
+
+        msg_ids = [v[1] for v in completed_by_name.values() if v[1] is not None and v[1] > 0]
+        first_msg = min(msg_ids) if msg_ids else None
+        final_name = src_name or str(completed_task.get("file_name") or "")
+        final_size = src_size if src_size > 0 else sum(v[0] for v in completed_by_name.values())
+        await conn.execute(
+            """
+            INSERT INTO completed_split_sets (
+                target_chat, parent_sha256, source_name, source_size, total_parts, first_message_id, completed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(target_chat, parent_sha256) DO UPDATE SET
+                source_name = CASE WHEN excluded.source_name != '' THEN excluded.source_name ELSE completed_split_sets.source_name END,
+                source_size = MAX(completed_split_sets.source_size, excluded.source_size),
+                total_parts = MAX(completed_split_sets.total_parts, excluded.total_parts),
+                first_message_id = COALESCE(completed_split_sets.first_message_id, excluded.first_message_id),
+                completed_at = MAX(completed_split_sets.completed_at, excluded.completed_at)
+            """,
+            (tchat, phash, final_name, final_size, required, first_msg, int(time.time() * 1000)),
+        )
+        await conn.commit()
+        return True
+
+
+async def forget_completed_record(
+    target_chat: str,
+    file_name: str,
+    file_size: int,
+    message_id: Optional[int] = None,
+    parent_sha256: str = "",
+) -> int:
+    """
+    Removes a completed upload from local history (tasks completed rows, synced_files, completed_split_sets)
+    so files deleted inside Telegram can be re-uploaded without disabling duplicate protection.
+    Never touches Telegram or original disk files.
+    """
+    clean_chat = str(target_chat or "").strip()
+    if not clean_chat:
+        return 0
+    norm_name = str(file_name or "").strip().lower()
+    norm_hash = str(parent_sha256 or "").strip().lower()
+    removed = 0
+    async with get_connection() as conn:
+        aliases = {clean_chat}
+        cur = await conn.execute(
+            "SELECT id, migrated_to FROM known_dialogs WHERE id = ? OR migrated_to = ?",
+            (clean_chat, clean_chat),
+        )
+        for r in await cur.fetchall():
+            if r["id"]:
+                aliases.add(str(r["id"]))
+            if r["migrated_to"]:
+                aliases.add(str(r["migrated_to"]))
+        alias_list = list(aliases)
+        ph = ",".join("?" for _ in alias_list)
+
+        if norm_name and int(file_size or 0) > 0:
+            c1 = await conn.execute(
+                f"DELETE FROM tasks WHERE status = 'completed' AND target_chat IN ({ph}) AND LOWER(file_name) = ? AND file_size = ?",
+                (*alias_list, norm_name, int(file_size)),
+            )
+            removed += c1.rowcount
+            c2 = await conn.execute(
+                f"DELETE FROM synced_files WHERE target_chat IN ({ph}) AND LOWER(file_name) = ? AND (file_size = ? OR original_file_size = ?)",
+                (*alias_list, norm_name, int(file_size), int(file_size)),
+            )
+            removed += c2.rowcount
+        if message_id is not None and int(message_id) > 0:
+            c3 = await conn.execute(
+                f"DELETE FROM tasks WHERE status = 'completed' AND target_chat IN ({ph}) AND message_id = ?",
+                (*alias_list, int(message_id)),
+            )
+            removed += c3.rowcount
+            c4 = await conn.execute(
+                f"DELETE FROM synced_files WHERE target_chat IN ({ph}) AND message_id = ?",
+                (*alias_list, int(message_id)),
+            )
+            removed += c4.rowcount
+        if norm_hash:
+            c5 = await conn.execute(
+                f"DELETE FROM completed_split_sets WHERE target_chat IN ({ph}) AND LOWER(parent_sha256) = ?",
+                (*alias_list, norm_hash),
+            )
+            removed += c5.rowcount
+        elif norm_name and int(file_size or 0) > 0:
+            c6 = await conn.execute(
+                f"DELETE FROM completed_split_sets WHERE target_chat IN ({ph}) AND LOWER(source_name) = ? AND source_size = ?",
+                (*alias_list, norm_name, int(file_size)),
+            )
+            removed += c6.rowcount
+        await conn.commit()
+    return removed

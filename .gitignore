@@ -22,8 +22,12 @@ android/.kotlin/
 android/build/
 android/app/build/
 android/local.properties
+android/app/src/full/jniLibs/**/*.so
+android/app/src/full/java/org/drinkless/tdlib/
 .gradle/
 *.apk
+*.so
+tdlib/
 
 # macOS App Build & Release Artifacts
 macos/dist/

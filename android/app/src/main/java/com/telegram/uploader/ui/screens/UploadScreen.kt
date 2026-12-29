@@ -43,6 +43,7 @@ import com.telegram.uploader.ui.components.SelectedMediaRow
 import com.telegram.uploader.ui.components.formatBytes
 import com.telegram.uploader.ui.theme.*
 import com.telegram.uploader.utils.FileSplitter
+import com.telegram.uploader.utils.UploadPrepManager
 import com.telegram.uploader.worker.UploadWorker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -54,6 +55,7 @@ import kotlin.math.max
 @Composable
 fun UploadScreen(
     initialUris: List<Uri> = emptyList(),
+    onInitialUrisConsumed: () -> Unit = {},
     onNavigateToQueue: () -> Unit
 ) {
     val context = LocalContext.current
@@ -71,7 +73,18 @@ fun UploadScreen(
     var autoSplitEnabled by remember { mutableStateOf(true) }
     var splitPreset by remember { mutableStateOf("bot48") } // "bot48" (phone Bot API) or "free1900" (export 1.9 GB parts)
     var sortOrder by remember { mutableStateOf(dbHelper.getSetting("upload_sort_order", "selected")) }
-    var isSplitting by remember { mutableStateOf(false) }
+    val prepState by UploadPrepManager.state.collectAsState()
+    var lastHandledQueueTick by remember { mutableStateOf(prepState.queuedTick) }
+    val isSplitting = prepState.isPreparing
+
+    LaunchedEffect(prepState.queuedTick) {
+        if (prepState.queuedTick > lastHandledQueueTick) {
+            lastHandledQueueTick = prepState.queuedTick
+            selectedList = emptyList()
+            Toast.makeText(context, prepState.lastBannerText.ifBlank { "Queued for background upload!" }, Toast.LENGTH_SHORT).show()
+            onNavigateToQueue()
+        }
+    }
 
     var dialogsList by remember { mutableStateOf(dbHelper.getKnownDialogs()) }
     var hiddenDialogsCount by remember { mutableStateOf(dbHelper.getHiddenDialogsCount()) }
@@ -81,6 +94,8 @@ fun UploadScreen(
     var isCheckingDuplicates by remember { mutableStateOf(false) }
     var showDuplicateDialog by remember { mutableStateOf(false) }
     var pendingRemoveDialogId by remember { mutableStateOf<String?>(null) }
+    var pendingForgetAction by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+    val splitHashCache = remember { mutableStateMapOf<String, String>() }
 
     suspend fun refreshDialogs(showFeedback: Boolean = false) {
         if (isFetchingDialogs) return
@@ -132,9 +147,10 @@ fun UploadScreen(
             }
 
             // Sync bidirectionally with Mac server (using saved URL or automatic local mDNS discovery)
+            val localSplits = dbHelper.getAllCompletedSplitSetsForSync()
             var syncedWithMac = false
             if (macUrl.isNotEmpty()) {
-                val macRes = telegramClient.syncWithDesktopServer(macUrl, liveDialogs)
+                val macRes = telegramClient.syncWithDesktopServer(macUrl, liveDialogs, localSplits)
                 macRes.onSuccess { syncData ->
                     syncedWithMac = true
                     dbHelper.markDialogsMigrated(syncData.migrations)
@@ -146,6 +162,9 @@ fun UploadScreen(
                         dbHelper.saveSyncedFiles(syncData.completedFiles)
                         macFilesCount = syncData.completedFiles.size
                     }
+                    if (syncData.splitSets.isNotEmpty()) {
+                        dbHelper.upsertCompletedSplitSets(syncData.splitSets)
+                    }
                 }.onFailure { ex ->
                     if (lastError == null) lastError = ex.message
                 }
@@ -154,7 +173,7 @@ fun UploadScreen(
             if (!syncedWithMac) {
                 val discoveredUrl = telegramClient.discoverDesktopServer(context, timeoutMs = 1200L)
                 if (!discoveredUrl.isNullOrBlank() && discoveredUrl != macUrl) {
-                    val discRes = telegramClient.syncWithDesktopServer(discoveredUrl, liveDialogs)
+                    val discRes = telegramClient.syncWithDesktopServer(discoveredUrl, liveDialogs, localSplits)
                     discRes.onSuccess { syncData ->
                         macUrl = syncData.normalizedBaseUrl
                         dbHelper.saveSetting("mac_server_url", syncData.normalizedBaseUrl)
@@ -166,6 +185,9 @@ fun UploadScreen(
                         if (syncData.completedFiles.isNotEmpty()) {
                             dbHelper.saveSyncedFiles(syncData.completedFiles)
                             macFilesCount = syncData.completedFiles.size
+                        }
+                        if (syncData.splitSets.isNotEmpty()) {
+                            dbHelper.upsertCompletedSplitSets(syncData.splitSets)
                         }
                         syncedWithMac = true
                     }
@@ -183,7 +205,7 @@ fun UploadScreen(
             }
 
             if (selectedList.isNotEmpty() && targetChat.isNotEmpty()) {
-                checkDuplicates(context, dbHelper, targetChat, selectedList) { updated ->
+                checkDuplicates(context, dbHelper, targetChat, selectedList, splitHashCache) { updated ->
                     selectedList = updated
                 }
             }
@@ -258,10 +280,13 @@ fun UploadScreen(
         contract = ActivityResultContracts.PickMultipleVisualMedia()
     ) { uris ->
         if (uris.isNotEmpty()) {
-            val extracted = uris.map { uri -> extractMediaInfo(context, uri) }
-            selectedList = (selectedList + extracted).distinctBy { it.name + it.size }
-            checkDuplicates(context, dbHelper, targetChat, selectedList) { updated ->
-                selectedList = updated
+            scope.launch {
+                val extracted = withContext(Dispatchers.IO) { uris.map { uri -> extractMediaInfo(context, uri) } }
+                val merged = (selectedList + extracted).distinctBy { "${it.name}|${it.size}" }
+                selectedList = merged
+                checkDuplicates(context, dbHelper, targetChat, merged, splitHashCache) { updated ->
+                    selectedList = updated
+                }
             }
         }
     }
@@ -270,10 +295,13 @@ fun UploadScreen(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) {
-            val extracted = uris.map { uri -> extractMediaInfo(context, uri) }
-            selectedList = (selectedList + extracted).distinctBy { it.name + it.size }
-            checkDuplicates(context, dbHelper, targetChat, selectedList) { updated ->
-                selectedList = updated
+            scope.launch {
+                val extracted = withContext(Dispatchers.IO) { uris.map { uri -> extractMediaInfo(context, uri) } }
+                val merged = (selectedList + extracted).distinctBy { "${it.name}|${it.size}" }
+                selectedList = merged
+                checkDuplicates(context, dbHelper, targetChat, merged, splitHashCache) { updated ->
+                    selectedList = updated
+                }
             }
         }
     }
@@ -281,9 +309,11 @@ fun UploadScreen(
     // Handle incoming share sheet URIs
     LaunchedEffect(initialUris) {
         if (initialUris.isNotEmpty()) {
-            val extracted = initialUris.map { uri -> extractMediaInfo(context, uri) }
-            selectedList = (selectedList + extracted).distinctBy { it.name + it.size }
-            checkDuplicates(context, dbHelper, targetChat, selectedList) { updated ->
+            val extracted = withContext(Dispatchers.IO) { initialUris.map { uri -> extractMediaInfo(context, uri) } }
+            val merged = (selectedList + extracted).distinctBy { "${it.name}|${it.size}" }
+            selectedList = merged
+            onInitialUrisConsumed()
+            checkDuplicates(context, dbHelper, targetChat, merged, splitHashCache) { updated ->
                 selectedList = updated
             }
         }
@@ -297,7 +327,79 @@ fun UploadScreen(
     // Duplicate check on target chat change
     LaunchedEffect(targetChat) {
         if (targetChat.isNotEmpty() && selectedList.isNotEmpty()) {
-            checkDuplicates(context, dbHelper, targetChat, selectedList) { updated ->
+            checkDuplicates(context, dbHelper, targetChat, selectedList, splitHashCache) { updated ->
+                selectedList = updated
+            }
+        }
+    }
+
+    // Live TDLib check: auto-unlock duplicates whose Telegram message was deleted (404).
+    val liveDupKey = remember(targetChat, selectedList) {
+        targetChat.trim() + "|" + selectedList.filter { it.isDuplicate }.joinToString(",") { "${it.name}|${it.size}" }
+    }
+    LaunchedEffect(liveDupKey) {
+        val cleanChat = targetChat.trim()
+        val mode = dbHelper.getSetting("upload_transport_mode", com.telegram.uploader.BuildConfig.DEFAULT_TRANSPORT)
+        if (cleanChat.isEmpty() || mode != "native_mtproto" || !com.telegram.uploader.BuildConfig.HAS_MTPROTO) return@LaunchedEffect
+        val dupItems = selectedList.filter { it.isDuplicate }.take(10)
+        if (dupItems.isEmpty()) return@LaunchedEffect
+        var unlockedCount = 0
+        for (item in dupItems) {
+            val msgId = withContext(Dispatchers.IO) { dbHelper.findCompletedMessageId(cleanChat, item.name, item.size) } ?: continue
+            val exists = com.telegram.uploader.network.MtprotoProvider.get()
+                .checkMessageExists(context, cleanChat, msgId)
+                .getOrNull()
+            if (exists == false) {
+                val pHash = splitHashCache["${item.uriString}|${item.size}"].orEmpty()
+                withContext(Dispatchers.IO) {
+                    dbHelper.forgetCompletedRecord(cleanChat, item.name, item.size, msgId, pHash)
+                }
+                unlockedCount++
+            }
+        }
+        if (unlockedCount > 0) {
+            checkDuplicates(context, dbHelper, cleanChat, selectedList, splitHashCache) { updated ->
+                selectedList = updated
+            }
+            Toast.makeText(
+                context,
+                "$unlockedCount file(s) deleted on Telegram — unlocked for re-upload!",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    // Background SHA-256 parent check for >48 MB files when destination has tracked split sets
+    val splitCheckKey = remember(targetChat, selectedList) {
+        targetChat.trim() + "|" + selectedList.joinToString(",") { "${it.uriString}|${it.size}" }
+    }
+    LaunchedEffect(splitCheckKey) {
+        val cleanChat = targetChat.trim()
+        if (cleanChat.isEmpty()) return@LaunchedEffect
+        val candidates = selectedList.filter { it.size > FileSplitter.BOT_API_SAFE_BYTES && !it.isDuplicate }
+        if (candidates.isEmpty()) return@LaunchedEffect
+        val splitSets = withContext(Dispatchers.IO) { dbHelper.getCompletedSplitSetsByChat(cleanChat) }
+        if (splitSets.isEmpty()) return@LaunchedEffect
+        val knownHashes = splitSets.map { it.parentSha256.lowercase() }.toSet()
+        var shouldRecheck = false
+        for (item in candidates) {
+            val key = "${item.uriString}|${item.size}"
+            val hash = splitHashCache[key] ?: withContext(Dispatchers.IO) {
+                try {
+                    FileSplitter.computeFileSha256(context, Uri.parse(item.uriString), item.size)
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    ""
+                }
+            }
+            if (hash.isNotEmpty()) {
+                splitHashCache[key] = hash
+                if (hash.lowercase() in knownHashes) shouldRecheck = true
+            }
+        }
+        if (shouldRecheck) {
+            checkDuplicates(context, dbHelper, cleanChat, selectedList, splitHashCache) { updated ->
                 selectedList = updated
             }
         }
@@ -368,37 +470,21 @@ fun UploadScreen(
                     }
 
                     Spacer(modifier = Modifier.height(8.dp))
-                    var isJoining by remember { mutableStateOf(false) }
                     val joinPicker = rememberLauncherForActivityResult(
                         contract = ActivityResultContracts.OpenMultipleDocuments()
                     ) { uris ->
                         if (uris.isNotEmpty()) {
-                            scope.launch {
-                                isJoining = true
-                                try {
-                                    val res = com.telegram.uploader.utils.JoinPartsHelper.joinSelectedPartsToDownloads(context, uris)
-                                    val verNote = if (res.verified) " • SHA-256 verified ✓" else ""
-                                    Toast.makeText(
-                                        context,
-                                        "Rebuilt ${res.fileName} (${formatBytes(res.totalBytes)})$verNote → ${res.savedLocation}",
-                                        Toast.LENGTH_LONG
-                                    ).show()
-                                } catch (e: Exception) {
-                                    Toast.makeText(context, "Join failed: ${e.message}", Toast.LENGTH_LONG).show()
-                                } finally {
-                                    isJoining = false
-                                }
-                            }
+                            UploadPrepManager.startJoinParts(context, uris)
                         }
                     }
                     OutlinedButton(
                         onClick = { joinPicker.launch(arrayOf("*/*")) },
-                        enabled = !isJoining,
+                        enabled = !isSplitting,
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = if (isJoining) "⏳ Joining Split Parts..." else "🧩 Join Downloaded Split Parts (.part001 + RESTORE_INFO)",
+                            text = if (isSplitting) "⏳ Preparing / Joining in Background..." else "🧩 Join Downloaded Split Parts (.part001 + RESTORE_INFO)",
                             fontSize = 11.sp,
                             color = TelegramLightBlue
                         )
@@ -513,13 +599,53 @@ fun UploadScreen(
         // List of selected files (previewed in chosen upload sequence with #1, #2, #3...)
         if (previewList.isNotEmpty()) {
             itemsIndexed(previewList) { idx, item ->
-                SelectedMediaRow(
-                    item = item,
-                    sequenceNumber = idx + 1,
-                    onRemove = {
-                        selectedList = selectedList.filterNot { it.uriString == item.uriString && it.name == item.name }
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    SelectedMediaRow(
+                        item = item,
+                        sequenceNumber = idx + 1,
+                        onRemove = {
+                            selectedList = selectedList.filterNot { it.uriString == item.uriString && it.name == item.name }
+                        }
+                    )
+                    if (item.isDuplicate && targetChat.trim().isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 6.dp, end = 6.dp, bottom = 4.dp),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    val cleanChat = targetChat.trim()
+                                    val pHash = splitHashCache["${item.uriString}|${item.size}"].orEmpty()
+                                    val knownMsgId = dbHelper.findCompletedMessageId(cleanChat, item.name, item.size)
+                                    pendingForgetAction = item.name to {
+                                        val removed = dbHelper.forgetCompletedRecord(
+                                            targetChat = cleanChat,
+                                            fileName = item.name,
+                                            fileSize = item.size,
+                                            messageId = knownMsgId,
+                                            parentSha256 = pHash
+                                        )
+                                        checkDuplicates(context, dbHelper, cleanChat, selectedList, splitHashCache) { updated ->
+                                            selectedList = updated
+                                        }
+                                        Toast.makeText(
+                                            context,
+                                            if (removed > 0) "Cleared local history — ready to re-upload!" else "Unlocked for re-upload.",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.height(26.dp)
+                            ) {
+                                Text("↻ Forget / Allow Re-upload…", fontSize = 10.sp, color = TextMuted)
+                            }
+                        }
                     }
-                )
+                }
             }
         }
 
@@ -829,14 +955,18 @@ fun UploadScreen(
                             OutlinedButton(
                                 onClick = { splitPreset = "bot48" },
                                 shape = RoundedCornerShape(8.dp),
+                                border = androidx.compose.foundation.BorderStroke(
+                                    width = if (splitPreset == "bot48") 2.dp else 1.dp,
+                                    color = if (splitPreset == "bot48") TelegramBlue else TelegramBorder
+                                ),
                                 colors = ButtonDefaults.outlinedButtonColors(
-                                    containerColor = if (splitPreset == "bot48") TelegramBlue.copy(alpha = 0.2f) else TelegramSecondaryBg
+                                    containerColor = if (splitPreset == "bot48") TelegramBlue.copy(alpha = 0.25f) else TelegramSecondaryBg
                                 ),
                                 modifier = Modifier.weight(1f),
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
                             ) {
                                 Text(
-                                    text = "📱 48 MB (Phone Bot)",
+                                    text = if (splitPreset == "bot48") "✓ 📱 48 MB (Phone Bot)" else "📱 48 MB (Phone Bot)",
                                     fontSize = 11.sp,
                                     color = if (splitPreset == "bot48") TelegramLightBlue else TextSecondary,
                                     fontWeight = FontWeight.SemiBold
@@ -845,14 +975,18 @@ fun UploadScreen(
                             OutlinedButton(
                                 onClick = { splitPreset = "free1900" },
                                 shape = RoundedCornerShape(8.dp),
+                                border = androidx.compose.foundation.BorderStroke(
+                                    width = if (splitPreset == "free1900") 2.dp else 1.dp,
+                                    color = if (splitPreset == "free1900") TelegramBlue else TelegramBorder
+                                ),
                                 colors = ButtonDefaults.outlinedButtonColors(
-                                    containerColor = if (splitPreset == "free1900") TelegramBlue.copy(alpha = 0.2f) else TelegramSecondaryBg
+                                    containerColor = if (splitPreset == "free1900") TelegramBlue.copy(alpha = 0.25f) else TelegramSecondaryBg
                                 ),
                                 modifier = Modifier.weight(1f),
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
                             ) {
                                 Text(
-                                    text = "💾 1.9 GB (Free TG Export)",
+                                    text = if (splitPreset == "free1900") "✓ 💾 1.9 GB (Export)" else "💾 1.9 GB (Free TG Export)",
                                     fontSize = 11.sp,
                                     color = if (splitPreset == "free1900") TelegramLightBlue else TextSecondary,
                                     fontWeight = FontWeight.SemiBold
@@ -880,7 +1014,68 @@ fun UploadScreen(
                         )
                     }
 
-                    Spacer(modifier = Modifier.height(16.dp))
+                    // Persistent inline preparation / status / error banner (never lost like a 2s Toast)
+                    if (prepState.isPreparing || prepState.lastBannerText.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        val bannerBg = when {
+                            prepState.isPreparing -> TelegramBlue.copy(alpha = 0.14f)
+                            prepState.isError -> AccentRed.copy(alpha = 0.14f)
+                            else -> AccentGreen.copy(alpha = 0.14f)
+                        }
+                        val bannerBorder = when {
+                            prepState.isPreparing -> TelegramBlue.copy(alpha = 0.5f)
+                            prepState.isError -> AccentRed.copy(alpha = 0.5f)
+                            else -> AccentGreen.copy(alpha = 0.5f)
+                        }
+                        val bannerText = if (prepState.isPreparing) {
+                            "⏳ ${prepState.statusText.ifBlank { "Preparing upload..." }}\nSafe to switch tabs — preparation continues in the background."
+                        } else {
+                            (if (prepState.isError) "⚠️ " else "✅ ") + prepState.lastBannerText
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(bannerBg)
+                                .border(1.dp, bannerBorder, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = bannerText,
+                                color = TextPrimary,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (!prepState.isPreparing) {
+                                TextButton(
+                                    onClick = { UploadPrepManager.clearBanner() },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(26.dp)
+                                ) {
+                                    Text("✕", fontSize = 12.sp, color = TextSecondary)
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    val activeMode = dbHelper.getSetting("upload_transport_mode", com.telegram.uploader.BuildConfig.DEFAULT_TRANSPORT)
+                    val modeBadge = when (activeMode) {
+                        "native_mtproto" -> if (com.telegram.uploader.BuildConfig.HAS_MTPROTO) "⚡ Mode: Native MTProto (TDLib ≤ 2 GB)" else "⚠️ Mode: Native MTProto unavailable in Lite APK"
+                        "mac_relay" -> "🖥 Mode: Mac Relay (≤ 1.9 GB via MTProto)"
+                        "bot_local_server" -> "🏠 Mode: Local Bot API Server (≤ 2 GB)"
+                        else -> "📱 Mode: Public Bot API (Tuned ≤ 48 MB Parts)"
+                    }
+                    Text(
+                        text = modeBadge,
+                        color = if (activeMode == "native_mtproto" && !com.telegram.uploader.BuildConfig.HAS_MTPROTO) AccentAmber else TelegramLightBlue,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(bottom = 6.dp)
+                    )
 
                     // Queue Upload or Export 1.9 GB Split Parts Button
                     Button(
@@ -890,37 +1085,13 @@ fun UploadScreen(
                                 return@Button
                             }
 
+                            val orderedMedia = sortMediaList(selectedList, sortOrder)
                             if (autoSplitEnabled && splitPreset == "free1900") {
-                                scope.launch {
-                                    isSplitting = true
-                                    try {
-                                        var exportedTotal = 0
-                                        val orderedMedia = sortMediaList(selectedList, sortOrder)
-                                        for (media in orderedMedia) {
-                                            if (media.size <= FileSplitter.FREE_TELEGRAM_1900_MB_BYTES) continue
-                                            val parts = FileSplitter.exportSplitPartsToDownloads(
-                                                context = context,
-                                                uri = Uri.parse(media.uriString),
-                                                originalName = media.name,
-                                                totalSize = media.size,
-                                                mediaType = media.mediaType,
-                                                forceDocument = forceDocument,
-                                                maxPartBytes = FileSplitter.FREE_TELEGRAM_1900_MB_BYTES
-                                            )
-                                            exportedTotal += parts.size
-                                        }
-                                        val msg = if (exportedTotal > 0) {
-                                            "Saved $exportedTotal part(s) (<= 1.9 GB each) to Downloads/TelegramUploader!"
-                                        } else {
-                                            "Selected files are already <= 1.9 GB (no splitting needed)."
-                                        }
-                                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                                    } catch (e: Exception) {
-                                        Toast.makeText(context, "Split failed: ${e.message}", Toast.LENGTH_LONG).show()
-                                    } finally {
-                                        isSplitting = false
-                                    }
-                                }
+                                UploadPrepManager.startExportFree1900(
+                                    context = context,
+                                    orderedMedia = orderedMedia,
+                                    forceDocument = forceDocument
+                                )
                                 return@Button
                             }
 
@@ -929,154 +1100,29 @@ fun UploadScreen(
                                 return@Button
                             }
 
+                            val transportMode = dbHelper.getSetting("upload_transport_mode", com.telegram.uploader.BuildConfig.DEFAULT_TRANSPORT)
                             val botToken = dbHelper.getSetting("bot_token", "")
-                            if (botToken.isEmpty()) {
+                            if (transportMode == "native_mtproto" && !com.telegram.uploader.BuildConfig.HAS_MTPROTO) {
+                                Toast.makeText(context, "Native MTProto is only in the Full (arm64-v8a) APK. Switch mode in Settings.", Toast.LENGTH_LONG).show()
+                                return@Button
+                            }
+                            if (transportMode != "mac_relay" && transportMode != "native_mtproto" && botToken.isEmpty()) {
                                 Toast.makeText(context, "Please configure your Bot Token in Settings first", Toast.LENGTH_LONG).show()
                                 return@Button
                             }
 
-                            // Save default chat and remember chat in persistent cache
                             val cleanChat = targetChat.trim()
-                            dbHelper.saveSetting("default_target_chat", cleanChat)
-                            dbHelper.saveSetting("default_chat_title", chatTitle)
-                            if (dialogsList.none { it.id == cleanChat }) {
-                                dbHelper.saveKnownDialogs(
-                                    listOf(
-                                        TelegramDialog(
-                                            id = cleanChat,
-                                            title = chatTitle.ifBlank { cleanChat },
-                                            type = "group"
-                                        )
-                                    )
-                                )
-                            }
-
-                            scope.launch {
-                                isSplitting = true
-                                try {
-                                    var queuedCount = 0
-                                    var skippedCount = 0
-                                    var splitPartsTotal = 0
-
-                                    val orderedMedia = sortMediaList(selectedList, sortOrder)
-                                    val batchSessionId = com.telegram.uploader.utils.SessionReportWriter.makeSessionId()
-                                    val createdSessionTasks = mutableListOf<UploadTask>()
-                                    var seqIdx = 0
-                                    for (media in orderedMedia) {
-                                        seqIdx++
-                                        if (autoSkipDuplicates && media.isDuplicate) {
-                                            skippedCount++
-                                            continue
-                                        }
-
-                                        val parts = if (autoSplitEnabled && media.size > FileSplitter.BOT_API_SAFE_BYTES) {
-                                            FileSplitter.splitForPhoneUpload(
-                                                context = context,
-                                                uri = Uri.parse(media.uriString),
-                                                originalName = media.name,
-                                                totalSize = media.size,
-                                                mimeType = media.mimeType,
-                                                mediaType = media.mediaType,
-                                                forceDocument = forceDocument,
-                                                maxPartBytes = FileSplitter.BOT_API_SAFE_BYTES
-                                            )
-                                        } else {
-                                            val stagedUri = withContext(Dispatchers.IO) {
-                                                FileSplitter.stagePickerUriToCacheIfNeeded(
-                                                    context = context,
-                                                    uri = Uri.parse(media.uriString),
-                                                    safeName = media.name,
-                                                    expectedSize = media.size
-                                                )
-                                            }
-                                            listOf(
-                                                com.telegram.uploader.utils.SplitPartResult(
-                                                    uriString = stagedUri,
-                                                    fileName = media.name,
-                                                    fileSize = media.size,
-                                                    mimeType = media.mimeType,
-                                                    mediaType = media.mediaType,
-                                                    forceDocument = forceDocument,
-                                                    partIndex = 1,
-                                                    totalParts = 1,
-                                                    isBinaryPart = false,
-                                                    sourceName = media.name
-                                                )
-                                            )
-                                        }
-
-                                        if (parts.size > 1) splitPartsTotal += parts.size
-                                        val baseCaption = caption.trim()
-                                        val binaryParts = parts.filter { it.isBinaryPart }
-                                        val enqueueList = if (binaryParts.size > 1) {
-                                            try {
-                                                parts + FileSplitter.writeRestoreInfoForBinaryParts(context, media.name, binaryParts)
-                                            } catch (_: Exception) {
-                                                parts
-                                            }
-                                        } else {
-                                            parts
-                                        }
-                                        for (part in enqueueList) {
-                                            val partCaption = when {
-                                                part.fileName.endsWith(".RESTORE_INFO.txt", ignoreCase = true) ->
-                                                    "[Restore Info] ${part.sourceName} — SHA-256 & 1-line join commands"
-                                                part.totalParts > 1 -> {
-                                                    val prefix = "[Part ${part.partIndex}/${part.totalParts}]"
-                                                    if (baseCaption.isNotEmpty()) "$prefix $baseCaption" else "$prefix ${part.sourceName}"
-                                                }
-                                                else -> baseCaption
-                                            }
-                                            val task = UploadTask(
-                                                uriString = part.uriString,
-                                                fileName = part.fileName,
-                                                fileSize = part.fileSize,
-                                                mimeType = part.mimeType,
-                                                mediaType = part.mediaType,
-                                                forceDocument = part.forceDocument,
-                                                targetChat = cleanChat,
-                                                chatTitle = chatTitle,
-                                                caption = partCaption,
-                                                sessionId = batchSessionId,
-                                                sequenceOrder = if (part.totalParts > 1) (seqIdx * 100 + part.partIndex) else seqIdx
-                                            )
-                                            val insertedId = dbHelper.insertTask(task)
-                                            createdSessionTasks.add(task.copy(id = insertedId))
-                                            queuedCount++
-                                        }
-                                    }
-
-                                    if (createdSessionTasks.isNotEmpty()) {
-                                        try {
-                                            com.telegram.uploader.utils.SessionReportWriter.writeSessionReport(
-                                                context, batchSessionId, createdSessionTasks
-                                            )
-                                        } catch (_: Exception) {}
-                                    }
-
-                                    // Ensure worker runs newly queued tasks even if user previously paused queue
-                                    UploadWorker.isQueuePausedFlag = false
-                                    dbHelper.saveSetting("queue_paused", "false")
-                                    if (queuedCount > 0) {
-                                        UploadWorker.enqueueWork(context)
-                                    }
-
-                                    val splitNote = if (splitPartsTotal > 0) " ($splitPartsTotal split parts)" else ""
-                                    val toastMsg = if (skippedCount > 0) {
-                                        "Queued $queuedCount item(s)$splitNote ($skippedCount duplicate(s) skipped)"
-                                    } else {
-                                        "Queued $queuedCount item(s)$splitNote for background upload!"
-                                    }
-                                    Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
-
-                                    selectedList = emptyList()
-                                    onNavigateToQueue()
-                                } catch (e: Exception) {
-                                    Toast.makeText(context, "Could not prepare upload: ${e.message}", Toast.LENGTH_LONG).show()
-                                } finally {
-                                    isSplitting = false
-                                }
-                            }
+                            UploadPrepManager.startQueueUpload(
+                                context = context,
+                                orderedMedia = orderedMedia,
+                                cleanChat = cleanChat,
+                                chatTitle = chatTitle,
+                                baseCaption = caption.trim(),
+                                forceDocument = forceDocument,
+                                autoSkipDuplicates = autoSkipDuplicates,
+                                autoSplitEnabled = autoSplitEnabled,
+                                rememberDialog = dialogsList.none { it.id == cleanChat }
+                            )
                         },
                         enabled = !isSplitting,
                         colors = ButtonDefaults.buttonColors(containerColor = TelegramBlue),
@@ -1087,11 +1133,11 @@ fun UploadScreen(
                     ) {
                         Text(
                             text = when {
-                                isSplitting -> "✂️ Splitting & Preparing..."
+                                isSplitting -> "⏳ Splitting & Preparing (Safe to Switch Tabs)..."
                                 autoSplitEnabled && splitPreset == "free1900" -> "💾 Split & Save 1.9 GB Parts"
                                 else -> "🚀 Start / Queue Upload"
                             },
-                            fontSize = 15.sp,
+                            fontSize = if (isSplitting) 13.sp else 15.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -1104,7 +1150,12 @@ fun UploadScreen(
     if (showDuplicateDialog) {
         var dupRefreshTick by remember { mutableStateOf(0) }
         var deletingKey by remember { mutableStateOf<String?>(null) }
+        var isVerifyingLive by remember { mutableStateOf(false) }
+        val activeTransport = remember(showDuplicateDialog) {
+            dbHelper.getSetting("upload_transport_mode", com.telegram.uploader.BuildConfig.DEFAULT_TRANSPORT)
+        }
         val knownInGroup = remember(targetChat, dupRefreshTick) { dbHelper.getKnownSignaturesByChat(targetChat) }
+        val trackedSplitSets = remember(targetChat, dupRefreshTick) { dbHelper.getCompletedSplitSetsByChat(targetChat) }
         val localCount = knownInGroup.count { it.telegramMessageId != null }
         val duplicateGroups = remember(knownInGroup) {
             knownInGroup
@@ -1141,6 +1192,94 @@ fun UploadScreen(
                         fontWeight = FontWeight.SemiBold,
                         color = TelegramLightBlue
                     )
+                    if (localCount > 0 && activeTransport == "native_mtproto" && com.telegram.uploader.BuildConfig.HAS_MTPROTO) {
+                        OutlinedButton(
+                            onClick = {
+                                isVerifyingLive = true
+                                scope.launch {
+                                    var checked = 0
+                                    var removed = 0
+                                    val targets = knownInGroup.filter { it.telegramMessageId != null }.take(25)
+                                    for (sig in targets) {
+                                        val mid = sig.telegramMessageId ?: continue
+                                        val exists = com.telegram.uploader.network.MtprotoProvider.get()
+                                            .checkMessageExists(context, targetChat, mid)
+                                            .getOrNull()
+                                        checked++
+                                        if (exists == false) {
+                                            withContext(Dispatchers.IO) {
+                                                dbHelper.forgetCompletedRecord(targetChat, sig.fileName, sig.fileSize, mid)
+                                            }
+                                            removed++
+                                        }
+                                    }
+                                    isVerifyingLive = false
+                                    dupRefreshTick++
+                                    if (selectedList.isNotEmpty()) {
+                                        checkDuplicates(context, dbHelper, targetChat, selectedList, splitHashCache) { updated ->
+                                            selectedList = updated
+                                        }
+                                    }
+                                    Toast.makeText(
+                                        context,
+                                        "Checked $checked msg(s) via TDLib: $removed deleted & unlocked for re-upload.",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            },
+                            enabled = !isVerifyingLive,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.height(30.dp),
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = if (isVerifyingLive) "Checking Telegram..." else "🔄 Verify Live via TDLib (up to 25)",
+                                fontSize = 11.sp,
+                                color = TelegramLightBlue
+                            )
+                        }
+                    }
+                    if (trackedSplitSets.isNotEmpty()) {
+                        Text(
+                            text = "Completed Split Sets Tracked (SHA-256): ${trackedSplitSets.size}",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = AccentGreen
+                        )
+                        trackedSplitSets.take(6).forEach { ss ->
+                            val msgPart = ss.firstMessageId?.let { " • First Msg #$it" } ?: ""
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "• ${ss.sourceName} (${formatBytes(ss.sourceSize)}, ${ss.totalParts} parts$msgPart)",
+                                    fontSize = 10.sp,
+                                    color = TextSecondary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    onClick = {
+                                        pendingForgetAction = "split set '${ss.sourceName}'" to {
+                                            dbHelper.forgetSplitSet(targetChat, ss.parentSha256)
+                                            dupRefreshTick++
+                                            if (selectedList.isNotEmpty()) {
+                                                checkDuplicates(context, dbHelper, targetChat, selectedList, splitHashCache) { updated ->
+                                                    selectedList = updated
+                                                }
+                                            }
+                                            Toast.makeText(context, "Forgot split set '${ss.sourceName}' — re-upload allowed.", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(24.dp)
+                                ) {
+                                    Text("Forget…", fontSize = 10.sp, color = TextMuted)
+                                }
+                            }
+                        }
+                    }
                     if (duplicateGroups.isNotEmpty()) {
                         Text(
                             text = "Duplicate Copies Found (${duplicateGroups.size}):",
@@ -1170,42 +1309,63 @@ fun UploadScreen(
                                     fontSize = 10.sp,
                                     color = TextSecondary
                                 )
-                                Button(
-                                    onClick = {
-                                        val token = dbHelper.getSetting("bot_token", "")
-                                        if (token.isEmpty()) {
-                                            Toast.makeText(context, "Connect Bot Token in Settings first.", Toast.LENGTH_SHORT).show()
-                                            return@Button
-                                        }
-                                        deletingKey = rowKey
-                                        scope.launch {
-                                            var deleted = 0
-                                            var lastErr: String? = null
-                                            for (mid in extraMsgIds) {
-                                                val res = telegramClient.deleteMessage(token, targetChat, mid)
-                                                if (res.isSuccess) deleted++ else lastErr = res.exceptionOrNull()?.message
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Button(
+                                        onClick = {
+                                            val token = dbHelper.getSetting("bot_token", "")
+                                            if (token.isEmpty()) {
+                                                Toast.makeText(context, "Connect Bot Token in Settings first.", Toast.LENGTH_SHORT).show()
+                                                return@Button
                                             }
-                                            deletingKey = null
-                                            dupRefreshTick++
-                                            val msg = when {
-                                                deleted == extraMsgIds.size -> "Deleted $deleted extra duplicate message(s)!"
-                                                deleted > 0 -> "Deleted $deleted/${extraMsgIds.size}; error: ${lastErr ?: "permission denied"}"
-                                                else -> "Delete failed (bot needs Admin Delete permission & <48h age): ${lastErr ?: "denied"}"
+                                            deletingKey = rowKey
+                                            scope.launch {
+                                                var deleted = 0
+                                                var lastErr: String? = null
+                                                for (mid in extraMsgIds) {
+                                                    val res = telegramClient.deleteMessage(token, targetChat, mid)
+                                                    if (res.isSuccess) deleted++ else lastErr = res.exceptionOrNull()?.message
+                                                }
+                                                deletingKey = null
+                                                dupRefreshTick++
+                                                val msg = when {
+                                                    deleted == extraMsgIds.size -> "Deleted $deleted extra duplicate message(s)!"
+                                                    deleted > 0 -> "Deleted $deleted/${extraMsgIds.size}; error: ${lastErr ?: "permission denied"}"
+                                                    else -> "Delete failed (bot needs Admin Delete permission & <48h age): ${lastErr ?: "denied"}"
+                                                }
+                                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                                             }
-                                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                                        }
-                                    },
-                                    enabled = deletingKey != rowKey,
-                                    colors = ButtonDefaults.buttonColors(containerColor = AccentRed.copy(alpha = 0.85f)),
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                    modifier = Modifier.height(28.dp),
-                                    shape = RoundedCornerShape(4.dp)
-                                ) {
-                                    Text(
-                                        text = if (deletingKey == rowKey) "Deleting..." else "🗑 Delete Extra Copy (${extraMsgIds.size})",
-                                        fontSize = 10.sp,
-                                        color = TextPrimary
-                                    )
+                                        },
+                                        enabled = deletingKey != rowKey,
+                                        colors = ButtonDefaults.buttonColors(containerColor = AccentRed.copy(alpha = 0.85f)),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        modifier = Modifier.height(28.dp),
+                                        shape = RoundedCornerShape(4.dp)
+                                    ) {
+                                        Text(
+                                            text = if (deletingKey == rowKey) "Deleting..." else "🗑 Delete Extra (${extraMsgIds.size})",
+                                            fontSize = 10.sp,
+                                            color = TextPrimary
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            pendingForgetAction = fname to {
+                                                dbHelper.forgetCompletedRecord(targetChat, fname, fsize)
+                                                dupRefreshTick++
+                                                if (selectedList.isNotEmpty()) {
+                                                    checkDuplicates(context, dbHelper, targetChat, selectedList, splitHashCache) { updated ->
+                                                        selectedList = updated
+                                                    }
+                                                }
+                                                Toast.makeText(context, "Cleared local index for '$fname' — re-upload allowed.", Toast.LENGTH_SHORT).show()
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        modifier = Modifier.height(28.dp),
+                                        shape = RoundedCornerShape(4.dp)
+                                    ) {
+                                        Text("↻ Forget…", fontSize = 10.sp, color = TextMuted)
+                                    }
                                 }
                             }
                         }
@@ -1226,6 +1386,36 @@ fun UploadScreen(
             confirmButton = {
                 TextButton(onClick = { showDuplicateDialog = false }) {
                     Text("Close", color = TelegramBlue)
+                }
+            },
+            containerColor = TelegramCardBg
+        )
+    }
+
+    pendingForgetAction?.let { (label, runForget) ->
+        AlertDialog(
+            onDismissRequest = { pendingForgetAction = null },
+            title = { Text("Forget Completed Record?", fontWeight = FontWeight.Bold, color = TextPrimary) },
+            text = {
+                Text(
+                    text = "Remove local completion history for \"$label\" so it can be re-uploaded with Auto-skip ON?\n\nThis does NOT delete the file from Telegram or your phone.",
+                    fontSize = 13.sp,
+                    color = TextSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingForgetAction = null
+                        runForget()
+                    }
+                ) {
+                    Text("Yes, Forget", color = AccentAmber, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingForgetAction = null }) {
+                    Text("Cancel", color = TextSecondary)
                 }
             },
             containerColor = TelegramCardBg
@@ -1294,6 +1484,13 @@ private fun extractMediaInfo(context: Context, uri: Uri): SelectedMedia {
     if (size <= 0L) {
         size = try {
             context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length.coerceAtLeast(0L) } ?: 0L
+        } catch (_: Exception) {
+            0L
+        }
+    }
+    if (size <= 0L) {
+        size = try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize.coerceAtLeast(0L) } ?: 0L
         } catch (_: Exception) {
             0L
         }
@@ -1375,11 +1572,49 @@ private fun isFaststartEquivalentSize(fileName: String, sizeA: Long, sizeB: Long
     return diff <= tolerance
 }
 
+private val legacyBinaryPartRegex = Regex("^(.+)\\.part(\\d+)$", RegexOption.IGNORE_CASE)
+
+private data class LegacySplitSetInfo(
+    val totalParts: Int,
+    val totalBytes: Long,
+    val firstMessageId: Long?
+)
+
+private fun buildLegacyBinarySplitIndex(existing: List<com.telegram.uploader.data.db.KnownFileSignature>): Map<String, LegacySplitSetInfo> {
+    val partsByBase = mutableMapOf<String, MutableMap<Int, Pair<Long, Long?>>>()
+    for (sig in existing) {
+        val m = legacyBinaryPartRegex.matchEntire(sig.fileName.trim()) ?: continue
+        val baseKey = m.groupValues[1].lowercase()
+        val partNum = m.groupValues[2].toIntOrNull() ?: continue
+        if (partNum <= 0 || sig.fileSize <= 0L) continue
+        val bucket = partsByBase.getOrPut(baseKey) { mutableMapOf() }
+        val prev = bucket[partNum]
+        if (prev == null || (prev.second == null && sig.telegramMessageId != null)) {
+            bucket[partNum] = sig.fileSize to sig.telegramMessageId
+        }
+    }
+    val result = mutableMapOf<String, LegacySplitSetInfo>()
+    for ((baseKey, partMap) in partsByBase) {
+        if (partMap.size < 2) continue
+        val nums = partMap.keys.sorted()
+        if (nums != (1..nums.size).toList()) continue
+        val totalBytes = partMap.values.sumOf { it.first }
+        val firstMsg = partMap[1]?.second ?: partMap.values.mapNotNull { it.second }.minOrNull()
+        result[baseKey] = LegacySplitSetInfo(
+            totalParts = partMap.size,
+            totalBytes = totalBytes,
+            firstMessageId = firstMsg
+        )
+    }
+    return result
+}
+
 private fun checkDuplicates(
     context: Context,
     db: AppDatabaseHelper,
     targetChat: String,
     items: List<SelectedMedia>,
+    splitHashCache: Map<String, String> = emptyMap(),
     onResult: (List<SelectedMedia>) -> Unit
 ) {
     if (targetChat.isEmpty()) {
@@ -1389,6 +1624,13 @@ private fun checkDuplicates(
 
     val existing = db.getKnownSignaturesByChat(targetChat)
     val byName = existing.groupBy { it.fileName.trim().lowercase() }
+    val hasOversized = items.any { it.size > FileSplitter.BOT_API_SAFE_BYTES }
+    val legacySplitIndex = if (hasOversized) buildLegacyBinarySplitIndex(existing) else emptyMap()
+    val splitSetsByHash = if (hasOversized) {
+        db.getCompletedSplitSetsByChat(targetChat).associateBy { it.parentSha256.lowercase() }
+    } else {
+        emptyMap()
+    }
 
     val updated = items.map { item ->
         val normName = item.name.trim().lowercase()
@@ -1396,7 +1638,18 @@ private fun checkDuplicates(
         val exactMatch = candidates.firstOrNull { sig ->
             sig.fileSize == item.size || sig.originalFileSize == item.size
         }
-        val faststartMatch = if (exactMatch == null) {
+        val parentHash = splitHashCache["${item.uriString}|${item.size}"]?.lowercase().orEmpty()
+        val splitHashMatch = if (exactMatch == null && parentHash.isNotEmpty()) {
+            splitSetsByHash[parentHash]
+        } else {
+            null
+        }
+        val legacySplitMatch = if (exactMatch == null && splitHashMatch == null && item.size > FileSplitter.BOT_API_SAFE_BYTES) {
+            legacySplitIndex[normName]?.takeIf { it.totalBytes == item.size }
+        } else {
+            null
+        }
+        val faststartMatch = if (exactMatch == null && splitHashMatch == null && legacySplitMatch == null) {
             candidates.firstOrNull { sig ->
                 isFaststartEquivalentSize(normName, item.size, sig.fileSize)
             }
@@ -1408,6 +1661,22 @@ private fun checkDuplicates(
             exactMatch != null -> {
                 val msgPart = exactMatch.telegramMessageId?.let { " (Message #$it)" } ?: ""
                 item.copy(isDuplicate = true, duplicateReason = "Already delivered to this group$msgPart")
+            }
+            splitHashMatch != null -> {
+                val msgPart = splitHashMatch.firstMessageId?.let { ", First Msg #$it" } ?: ""
+                val reason = if (splitHashMatch.sourceName.equals(item.name, ignoreCase = true)) {
+                    "Already uploaded as ${splitHashMatch.totalParts}-part split set (SHA-256 match$msgPart)"
+                } else {
+                    "Already uploaded as '${splitHashMatch.sourceName}' (${splitHashMatch.totalParts}-part split set, SHA-256 match$msgPart)"
+                }
+                item.copy(isDuplicate = true, duplicateReason = reason)
+            }
+            legacySplitMatch != null -> {
+                val msgPart = legacySplitMatch.firstMessageId?.let { " (First Msg #$it)" } ?: ""
+                item.copy(
+                    isDuplicate = true,
+                    duplicateReason = "Already uploaded as ${legacySplitMatch.totalParts}-part split set$msgPart (total size match)"
+                )
             }
             faststartMatch != null -> {
                 val msgPart = faststartMatch.telegramMessageId?.let { " (Message #$it)" } ?: ""

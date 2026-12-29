@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Telegram Resumable Media Uploader</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=4.7">
+  <link rel="stylesheet" href="/static/css/style.css?v=4.9">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🚀</text></svg>">
 </head>
 <body>
@@ -29,8 +29,9 @@
         <button type="button" id="btn-toggle-active-dock" class="btn btn-secondary btn-sm pin-toggle-btn is-pinned" onclick="toggleActiveDock()" title="Keep currently uploading file(s) always visible across all tabs" style="border-radius: 9999px; padding: 5px 11px; font-weight: 600;">👁 Active On</button>
         <button type="button" id="header-btn-settings" class="btn btn-secondary btn-sm" onclick="switchTab('settings')" title="Open Telegram, Engine, Themes &amp; Reminders Settings" style="border-radius: 9999px; padding: 5px 11px; font-weight: 600;">⚙️ Settings</button>
         <button type="button" id="header-btn-join" class="btn btn-secondary btn-sm" onclick="openJoinModal()" title="Join split .part001/.part002 files locally or download &amp; join from Telegram" style="border-radius: 9999px; padding: 5px 11px; font-weight: 600;">🧩 Join Parts</button>
+        <button type="button" id="header-btn-notifications" class="btn btn-secondary btn-sm" onclick="openNotificationsModal()" title="View all upload, session, cache &amp; error notifications" style="border-radius: 9999px; padding: 5px 11px; font-weight: 600;">🔔 Alerts <span id="notif-unread-badge" style="display: none; background: var(--accent-red); color: #fff; border-radius: 9999px; padding: 0 5px; font-size: 0.68rem; margin-left: 3px;">0</span></button>
         <button type="button" id="header-btn-guide" class="btn btn-secondary btn-sm" onclick="openUserGuideModal()" title="Open in-app End-User Guide (install, setup, features &amp; FAQ)" style="border-radius: 9999px; padding: 5px 11px; font-weight: 600;">📖 Guide</button>
-        <button type="button" id="header-btn-about" class="btn btn-secondary btn-sm" onclick="openAboutModal()" title="View Version, Recent Changes, Version History, Tips &amp; About" style="border-radius: 9999px; padding: 5px 11px; font-weight: 600;">ℹ️ About v1.7.4</button>
+        <button type="button" id="header-btn-about" class="btn btn-secondary btn-sm" onclick="openAboutModal()" title="View Version, Recent Changes, Version History, Tips &amp; About" style="border-radius: 9999px; padding: 5px 11px; font-weight: 600;">ℹ️ About v1.10.0</button>
         <button type="button" id="header-btn-pause-all" class="btn btn-secondary btn-sm" onclick="pauseAllQueue()" title="Pause all uploads & keep saved chunk progress to shift or finish later" style="border-radius: 9999px; padding: 5px 12px; font-weight: 600;">⏸ Pause All</button>
         <button type="button" id="header-btn-resume-all" class="btn btn-primary btn-sm" onclick="resumeAllQueue()" title="Resume all paused uploads from their saved chunks" style="border-radius: 9999px; padding: 5px 12px; font-weight: 600;">▶ Resume All</button>
         <a href="/download/app.apk" class="btn btn-secondary btn-sm" style="display: flex; align-items: center; gap: 0.4rem; text-decoration: none; font-size: 0.78rem; padding: 4px 10px; border-radius: 9999px;" download>
@@ -65,7 +66,7 @@
         <div class="stat-card">
           <span class="stat-label">Upload Engine</span>
           <span class="stat-value" style="font-size: 1.05rem; color: var(--tg-blue);">MTProto Resumable</span>
-          <span id="stat-engine-sub" class="stat-sub">3x parallel sockets &bull; v1.7.4 (Build 11)</span>
+          <span id="stat-engine-sub" class="stat-sub">3x parallel sockets &bull; v1.10.0 (Build 17)</span>
         </div>
       </div>
 
@@ -471,15 +472,21 @@
           </div>
 
           <div class="form-group">
-            <label class="form-label">Max Concurrent Chunks</label>
-            <input type="number" id="setting-concurrent" class="form-control" min="1" max="12" value="4">
-            <small style="color: var(--text-muted); font-size: 0.75rem;">Parallel chunk uploads per file (4–6 recommended; 8–12 on fast fiber).</small>
+            <label class="form-label">Max Concurrent Chunks <button type="button" class="help-q-btn" onclick="openHelp('speed_tuning')" title="Help">?</button></label>
+            <input type="number" id="setting-concurrent" class="form-control" min="1" max="24" value="6">
+            <small style="color: var(--text-muted); font-size: 0.75rem;">Parallel chunk uploads per file (6–12 recommended; up to 24 on fast fiber).</small>
           </div>
 
           <div class="form-group">
-            <label class="form-label">Parallel MTProto Sockets per File (1–4)</label>
-            <input type="number" id="setting-parallel-sockets" class="form-control" min="1" max="4" value="3">
-            <small style="color: var(--text-muted); font-size: 0.75rem;">Opens 2–4 separate TCP connections per file so high-latency routes (~280 ms without a VPN) upload much faster. Safely falls back to 1 socket if an extra connection drops.</small>
+            <label class="form-label">Parallel MTProto Sockets per File (1–8)</label>
+            <input type="number" id="setting-parallel-sockets" class="form-control" min="1" max="8" value="3">
+            <small style="color: var(--text-muted); font-size: 0.75rem;">Opens 2–8 separate TCP connections per file so high-latency routes (~280 ms without a VPN) upload much faster. Safely falls back if an extra connection drops.</small>
+          </div>
+
+          <div class="form-group">
+            <label class="form-label">Max Global In-Flight Chunk RPCs (4–24)</label>
+            <input type="number" id="setting-max-global-rpcs" class="form-control" min="4" max="24" value="12">
+            <small style="color: var(--text-muted); font-size: 0.75rem;">Caps total concurrent 512 KB chunks across all files &amp; sockets (default 12, faster FloodWait recovery). Raise to 16–24 on high-speed links if no FloodWaits occur.</small>
           </div>
 
           <div class="form-group">
@@ -565,10 +572,14 @@
           <!-- Storage & Upload Cache Management -->
           <div style="margin-top: 1.5rem; padding-top: 1.25rem; border-top: 1px solid var(--border-color);">
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
-              <strong style="font-size: 0.92rem; color: var(--text-primary);">💾 Storage &amp; Upload Cache</strong>
+              <strong style="font-size: 0.92rem; color: var(--text-primary);">💾 Disk Space Breakdown &amp; Cache <button type="button" class="help-q-btn" onclick="openHelp('storage_breakdown')" title="Help">?</button></strong>
               <button type="button" class="btn btn-secondary btn-sm" onclick="loadCacheStats()" style="font-size: 0.72rem; padding: 2px 8px;">🔄 Refresh</button>
             </div>
             <div style="background: rgba(15, 23, 42, 0.55); border: 1px solid var(--border-color); border-radius: var(--radius-sm); padding: 0.75rem; font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 0.85rem; display: flex; flex-direction: column; gap: 0.35rem;">
+              <div style="display: flex; flex-direction: column; gap: 3px; padding-bottom: 0.45rem; margin-bottom: 0.15rem; border-bottom: 1px dashed var(--border-color);">
+                <span style="white-space: nowrap; font-size: 0.75rem; color: var(--text-muted);">Active Data Folder:</span>
+                <code id="cache-data-folder" style="color: var(--text-primary); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.71rem; line-height: 1.35; overflow-wrap: anywhere; word-break: normal; background: rgba(255, 255, 255, 0.04); padding: 4px 6px; border-radius: 5px; user-select: all;">Checking...</code>
+              </div>
               <div style="display: flex; justify-content: space-between;">
                 <span>Staged Upload Cache:</span>
                 <strong id="cache-uploads-size" style="color: var(--text-primary);">Checking...</strong>
@@ -585,12 +596,17 @@
                 <span>Reclaimable Cache:</span>
                 <strong id="cache-total-size" style="color: var(--telegram-light);">Checking...</strong>
               </div>
+              <div id="storage-breakdown-list" style="display: flex; flex-direction: column; gap: 0.35rem; margin-top: 0.4rem; padding-top: 0.45rem; border-top: 1px dashed var(--border-color); font-size: 0.76rem;"></div>
+              <div style="display: flex; justify-content: space-between; padding-top: 0.35rem; margin-top: 0.2rem; border-top: 1px solid var(--border-color); font-size: 0.76rem;">
+                <span id="storage-disk-free">Free disk: Checking...</span>
+                <strong id="storage-grand-total" style="color: var(--text-primary);">Total: Checking...</strong>
+              </div>
             </div>
             <button type="button" id="btn-clear-cache" class="btn btn-danger btn-block" onclick="clearUploadCache()">
               🧹 Clear Upload Cache
             </button>
             <small style="display: block; color: var(--text-muted); font-size: 0.72rem; margin-top: 0.5rem;">
-              Safely removes temporary staged uploads &amp; thumbnail previews. Media already in Telegram, active queued files, and your original disk folders are never touched.
+              Safely removes temporary staged uploads &amp; thumbnail previews. Media already in Telegram, active queued files, auth sessions, config, and your original disk folders are never touched.
             </small>
           </div>
         </div>
@@ -624,22 +640,37 @@
                 <input type="time" id="setting-reminder-time" class="form-control" value="21:00" onchange="saveReminderPrefs()" style="max-width: 150px;">
                 <small style="display: block; color: var(--text-muted); font-size: 0.72rem; margin-top: 0.25rem;">Works while the app/dashboard is open; falls back to an in-app banner if desktop notification permission is off.</small>
               </div>
+              <div style="margin-top: 0.9rem; padding-top: 0.75rem; border-top: 1px dashed var(--border-color);">
+                <label class="form-label">🔔 Notifications &amp; Telegram Bot Push <button type="button" class="help-q-btn" onclick="openHelp('notifications')" title="Help">?</button></label>
+                <input type="text" id="setting-notify-chat-id" class="form-control" placeholder="Bot DM user ID or -100... channel ID" style="margin-bottom: 0.45rem; font-size: 0.8rem;">
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.25rem; font-size: 0.76rem; margin-bottom: 0.5rem;">
+                  <label class="form-check"><input type="checkbox" id="setting-notify-file-done"><span>Per file done</span></label>
+                  <label class="form-check"><input type="checkbox" id="setting-notify-session-done" checked><span>Session done</span></label>
+                  <label class="form-check"><input type="checkbox" id="setting-notify-cache-cleared" checked><span>Cache cleared</span></label>
+                  <label class="form-check"><input type="checkbox" id="setting-notify-error" checked><span>Upload errors</span></label>
+                </div>
+                <div style="display: flex; gap: 0.45rem; flex-wrap: wrap;">
+                  <button type="button" class="btn btn-secondary btn-sm" onclick="saveNotificationSettings()">Save Alert Settings</button>
+                  <button type="button" class="btn btn-primary btn-sm" onclick="testTelegramNotification()">📤 Test Bot Push</button>
+                  <button type="button" class="btn btn-secondary btn-sm" onclick="openNotificationsModal()">🔔 View Alerts</button>
+                </div>
+                <small style="display: block; color: var(--text-muted); font-size: 0.71rem; margin-top: 0.25rem;">Press <code>/start</code> once inside your bot chat on Telegram so it can DM you.</small>
+              </div>
             </div>
 
             <div>
               <strong style="font-size: 0.88rem; color: var(--text-primary);">ℹ️ About Telegram Media Uploader</strong>
-              <div id="about-version-line" style="font-size: 0.8rem; color: var(--tg-blue); font-weight: 600; margin-top: 0.25rem;">Version v1.7.4 (Build 11)</div>
+              <div id="about-version-line" style="font-size: 0.8rem; color: var(--tg-blue); font-weight: 600; margin-top: 0.25rem;">Version v1.9.0 (Build 16)</div>
               <div id="about-creator-line" style="font-size: 0.78rem; color: var(--text-secondary); margin-top: 0.15rem;">Developed by Amol Vasant Bharambe (@amolvbharambe)</div>
               <div style="margin-top: 0.5rem;">
                 <button type="button" class="btn btn-primary btn-sm" onclick="openUserGuideModal()">📖 Open End-User Guide</button>
               </div>
               <div style="margin-top: 0.65rem;">
-                <strong style="font-size: 0.82rem; color: var(--text-primary);">✨ Recent Changes (v1.7.4 Build 11)</strong>
+                <strong style="font-size: 0.82rem; color: var(--text-primary);">✨ Recent Changes (v1.9.0 Build 16)</strong>
                 <ul class="about-list">
-                  <li>Accurate audio MIME types + <code>ffprobe</code> tags for <code>.flac</code>, <code>.wav</code>, <code>.ogg</code>, <code>.opus</code>, <code>.aac</code>, <code>.wma</code>, <code>.aiff</code>, <code>.alac</code>, <code>.ape</code>, <code>.wv</code>.</li>
-                  <li>Lossless playable audio chunk splitting (<code>ffmpeg -c copy</code>) so large mixes play sequentially in Telegram.</li>
-                  <li>Auto-uploaded <code>.RESTORE_INFO.txt</code> (SHA-256 + 1-line Mac/Windows join commands) for binary split archives.</li>
-                  <li>New <strong>🧩 Join Parts</strong> modal (local folder join + <strong>Download &amp; Join from Telegram</strong>) and <code>cli.py join</code>.</li>
+                  <li><strong>Cross-platform <code>parent_sha256</code> split-set sync:</strong> Mac &amp; Android now share completed split archive hashes via Wi-Fi &amp; Private Telegram Cloud Sync (backward-compatible).</li>
+                  <li><strong>Automated unit tests</strong> added for Disk Space Breakdown, safe per-category cleanup / Vacuum DB, Notifications Center &amp; Bot Token redaction.</li>
+                  <li>Preserves v1.8.0 session-end cache sweep, 🔔 Alerts Center, Bot push &amp; MTProto speed boost.</li>
                 </ul>
               </div>
             </div>
@@ -656,6 +687,11 @@
               <details style="margin-top: 0.65rem; font-size: 0.76rem; color: var(--text-secondary);">
                 <summary style="cursor: pointer; font-weight: 600; color: var(--text-primary);">📜 Version History</summary>
                 <ul class="about-list" style="margin-top: 0.3rem;">
+                  <li><strong>v1.9.0 (Build 16):</strong> Cross-platform <code>parent_sha256</code> split-set sync (Wi-Fi &amp; Cloud) + automated unit tests for storage breakdown, Vacuum DB &amp; alerts/redaction.</li>
+                  <li><strong>v1.8.0 (Build 15):</strong> Session-end cache sweep + freed-bytes notification, persistent 🔔 Alerts Center + optional Telegram Bot push, full Disk Space Breakdown with per-category Clear/Vacuum DB, and MTProto speed boost (<code>4–24</code> global RPCs, up to <code>8</code> sockets, faster FloodWait recovery).</li>
+                  <li><strong>v1.7.6 (Build 14):</strong> Synced backend <code>/api/status</code> version, stacked selectable Active Data Folder path display, and updated standalone macOS user guide.</li>
+                  <li><strong>v1.7.6 (Build 13):</strong> Stacked, selectable Active Data Folder path display in Storage &amp; Upload Cache + synced Version History.</li>
+                  <li><strong>v1.7.5 (Build 12):</strong> Live Active Data Folder &amp; Standalone/External badge + reclaimable cache size in Menu Bar, App Menu &amp; About; Apple Silicon default build.</li>
                   <li><strong>v1.7.4 (Build 11):</strong> Exact audio MIME/metadata (.flac/.wav/.ogg/.opus/.aac), playable audio splitting, RESTORE_INFO.txt SHA-256, Join Parts modal, Telegram Download &amp; Join, and <code>cli.py join</code>.</li>
                   <li><strong>v1.7.3 (Build 10):</strong> In-app End-User Guide, macOS Keychain secret storage + chmod 600 config.json &amp; Help menu entry.</li>
                   <li><strong>v1.7.2 (Build 9):</strong> Fixed strict-order deadlock at 100%, added HELD (ORDER) badge + Skip Hold button, top-bar Settings/About pills &amp; macOS Settings/Help menus.</li>
@@ -729,7 +765,7 @@
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.8rem; border-bottom: 1px solid var(--border-color); padding-bottom: 0.6rem;">
         <div>
           <h3 style="font-size: 1.05rem; margin: 0;">ℹ️ About Telegram Media Uploader</h3>
-          <div id="about-modal-version" style="font-size: 0.8rem; color: var(--tg-blue); font-weight: 600; margin-top: 2px;">Version v1.7.4 (Build 11)</div>
+          <div id="about-modal-version" style="font-size: 0.8rem; color: var(--tg-blue); font-weight: 600; margin-top: 2px;">Version v1.10.0 (Build 17)</div>
           <div id="about-modal-creator" style="font-size: 0.76rem; color: var(--text-secondary);">Developed by Amol Vasant Bharambe (@amolvbharambe)</div>
         </div>
         <button type="button" onclick="closeAboutModal()" style="background: none; border: none; font-size: 1.25rem; color: var(--text-muted); cursor: pointer;">✕</button>
@@ -740,11 +776,12 @@
         <button type="button" class="btn btn-secondary btn-sm" onclick="closeAboutModal(); openHelp('queue_qos');">❓ Help</button>
       </div>
       <div id="about-modal-recent" style="margin-bottom: 0.85rem;">
-        <strong style="font-size: 0.85rem; color: var(--text-primary);">✨ Recent Changes (v1.7.4 Build 11)</strong>
+        <strong style="font-size: 0.85rem; color: var(--text-primary);">✨ Recent Changes (v1.10.0 Build 17)</strong>
         <ul class="about-list" style="margin-top: 0.3rem;">
-          <li>Accurate audio MIME + <code>ffprobe</code> tags (<code>.flac/.wav/.ogg/.opus/.aac/.wma/.aiff/.alac</code>) + playable audio split.</li>
-          <li>Auto-uploaded <code>.RESTORE_INFO.txt</code> with SHA-256 &amp; join commands for binary splits.</li>
-          <li><strong>🧩 Join Parts</strong> modal (local folder join + <strong>Download &amp; Join from Telegram</strong>) &amp; <code>cli.py join</code>.</li>
+          <li>Removed hardcoded shared Telegram <code>api_id</code>/<code>api_hash</code> fallbacks — now requires your personal credentials from <code>my.telegram.org</code> (stored in macOS Keychain).</li>
+          <li>Added confirmation-guarded <strong>↻ Forget…</strong> on completed Queue cards (<code>POST /api/tasks/{id}/forget</code>) for 1:1 parity with Android.</li>
+          <li>Desktop binary splitter now tags parts with <code>parent_sha256</code> from <code>RESTORE_INFO.txt</code> and auto-records completed split sets into <code>completed_split_sets</code> for cross-platform sync.</li>
+          <li><code>notifications.py</code> now also redacts saved <code>api_hash</code> strings from alerts.</li>
         </ul>
       </div>
       <div id="about-modal-tips" style="margin-bottom: 0.85rem;">
@@ -758,6 +795,10 @@
       <details id="about-modal-history" open style="font-size: 0.78rem; color: var(--text-secondary);">
         <summary style="cursor: pointer; font-weight: 600; color: var(--text-primary);">📜 Version History</summary>
         <ul class="about-list" style="margin-top: 0.3rem;">
+          <li><strong>v1.10.0 (Build 17):</strong> Removed hardcoded shared <code>api_id</code>/<code>api_hash</code> fallback, confirmation-guarded ↻ Forget on completed cards, Desktop <code>parent_sha256</code> split-set recording &amp; <code>api_hash</code> alert redaction.</li>
+          <li><strong>v1.9.0 (Build 16):</strong> Cross-platform <code>parent_sha256</code> split-set sync (Mac ↔ Android Wi-Fi &amp; Cloud) and unit tests for storage breakdown, Vacuum DB &amp; alert redaction.</li>
+          <li><strong>v1.8.0 (Build 15):</strong> Session-end cache sweep, 🔔 Alerts Center + Telegram Bot push, full Disk Space Breakdown + Vacuum DB, and <code>4–24</code> Global RPC / <code>1–8</code> socket speed boost.</li>
+          <li><strong>v1.7.6 (Build 14):</strong> Synced version &amp; stacked Active Data Folder path.</li>
           <li><strong>v1.7.4 (Build 11):</strong> Audio MIME/metadata + playable split, RESTORE_INFO.txt SHA-256, Join Parts &amp; Telegram Download-and-Join.</li>
           <li><strong>v1.7.3 (Build 10):</strong> In-app End-User Guide, macOS Keychain storage + chmod 600 config.json.</li>
           <li><strong>v1.7.2 (Build 9):</strong> Deadlock fix for strict-order gate, HELD (ORDER) badge + Skip, top-bar Settings/About pills &amp; macOS menus.</li>
@@ -777,7 +818,7 @@
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.8rem; border-bottom: 1px solid var(--border-color); padding-bottom: 0.6rem;">
         <div>
           <h3 style="font-size: 1.05rem; margin: 0;">📖 End-User Guide</h3>
-          <div id="guide-modal-version" style="font-size: 0.78rem; color: var(--tg-blue); font-weight: 600; margin-top: 2px;">v1.7.4 (Build 11)</div>
+          <div id="guide-modal-version" style="font-size: 0.78rem; color: var(--tg-blue); font-weight: 600; margin-top: 2px;">v1.10.0 (Build 17)</div>
         </div>
         <button type="button" onclick="closeUserGuideModal()" style="background: none; border: none; font-size: 1.25rem; color: var(--text-muted); cursor: pointer;">✕</button>
       </div>
@@ -801,7 +842,9 @@
           <strong style="color: var(--text-primary);">3. Key Features &amp; Speed Tuning</strong>
           <ul class="about-list" style="margin-top: 0.25rem;">
             <li><strong>Resumable MTProto Engine:</strong> Tracks every uploaded chunk in SQLite — survives drops, restarts &amp; sleeps without starting over.</li>
-            <li><strong>Recommended Speed Settings:</strong> Start with <em>Simultaneous Files = 1–2</em>, <em>Concurrent Chunks = 4–6</em>, <em>Parallel Sockets = 3</em>. Global FloodWait cooldown &amp; adaptive RPC pacing handle rate limits silently.</li>
+            <li><strong>Recommended Speed Settings:</strong> Start with <em>Simultaneous Files = 1–2</em>, <em>Concurrent Chunks = 6–12</em>, <em>Parallel Sockets = 3–6</em>, and <em>Max Global RPCs = 12</em> (raise to <code>16–24</code> on fast fiber). Global FloodWait cooldown &amp; adaptive RPC pacing handle rate limits automatically.</li>
+            <li><strong>Notifications &amp; Telegram Push:</strong> Open <strong>🔔 Alerts</strong> anytime to review upload, session, cache-cleared &amp; error history (latest 500). Optionally add a Bot DM/channel Chat ID in Settings to receive Telegram pushes (press <code>/start</code> once in your bot chat first).</li>
+            <li><strong>Disk Space Breakdown:</strong> Settings shows exact bytes used by staged uploads, active queue, thumbnails, reports, logs, SQLite DB, sessions, config, and macOS <code>venv/</code>, with safe per-category Clear and Vacuum DB buttons.</li>
             <li><strong>Strict Delivery Order:</strong> Later 100%-uploaded files show <strong>⏳ HELD (ORDER)</strong> while earlier retrying files run cleanly in freed slots. Tap <strong>⏭ Skip</strong> anytime to release immediately.</li>
             <li><strong>Auto-Split (&le; 1.9 GB) &amp; Faststart:</strong> Stays under Free Telegram's 2 GB limit and remuxes videos losslessly for instant streaming.</li>
             <li><strong>QoS, Filters &amp; Reports:</strong> Throttle live mid-upload, search/filter by Date/Group/Status, toggle Compact Table, export <code>.txt/.csv/.json</code> reports, switch Dark/AMOLED/Light/System themes, and sync with Android via Private Telegram Cloud Sync or trusted local Wi-Fi.</li>
@@ -865,9 +908,25 @@
     </div>
   </div>
 
+  <!-- Notifications Center Modal -->
+  <div id="notifications-modal" class="modal" style="display: none;">
+    <div class="modal-backdrop" onclick="closeNotificationsModal()"></div>
+    <div class="modal-content" style="max-width: 640px; width: 92%; max-height: 85vh; overflow-y: auto;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.85rem; border-bottom: 1px solid var(--border-color); padding-bottom: 0.6rem; gap: 0.5rem; flex-wrap: wrap;">
+        <h3 style="font-size: 1.05rem; margin: 0;">🔔 Notifications &amp; Activity Log</h3>
+        <div style="display: flex; gap: 0.4rem; align-items: center;">
+          <button type="button" class="btn btn-secondary btn-sm" onclick="markAllNotificationsRead()">✓ Mark All Read</button>
+          <button type="button" class="btn btn-danger btn-sm" onclick="clearAllNotifications()">🗑 Clear All</button>
+          <button type="button" onclick="closeNotificationsModal()" style="background: none; border: none; font-size: 1.25rem; color: var(--text-muted); cursor: pointer;">✕</button>
+        </div>
+      </div>
+      <div id="notifications-modal-body" style="display: flex; flex-direction: column; gap: 0.5rem; font-size: 0.82rem; color: var(--text-secondary);">Loading notifications...</div>
+    </div>
+  </div>
+
   <!-- Toast Notification Container -->
   <div id="toast-container"></div>
 
-  <script src="/static/js/app.js?v=4.7"></script>
+  <script src="/static/js/app.js?v=4.9"></script>
 </body>
 </html>

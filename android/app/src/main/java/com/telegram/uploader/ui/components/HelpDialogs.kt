@@ -46,7 +46,7 @@ object HelpCatalog {
         "upload_options" -> "Caption, Original File, Duplicates & Auto-Split" to
             "What: Controls how files are sent and split.\n\n" +
             "• Original File / Document: Sends uncompressed bytes (high-res/HEIC/RAW/10MB+ images switch automatically to avoid Telegram compression).\n" +
-            "• Auto-skip duplicates: Compares name + size (plus faststart video tolerance) against local and synced history.\n" +
+            "• Auto-skip duplicates: Compares name + size, faststart video tolerance, completed .partNNN total byte size, and parent SHA-256 for > 48 MB split sets (catches renamed or playable MP4 splits & skips before splitting).\n" +
             "• Auto-split (48 MB): Splits oversized files into playable MP4 segments or .partNNN chunks to stay under Telegram Bot API's 50 MB upload cap.\n" +
             "• 1.9 GB Export: Saves split parts directly to Downloads/TelegramUploader for uploading via Free Telegram on Mac/Desktop.\n\n" +
             "Risk & Safety: Original phone files are never deleted or overwritten."
@@ -70,11 +70,11 @@ object HelpCatalog {
             "Privacy: Stores only a compressed gzip index (telegram_uploader_sync.json.gz). Your Bot Token is NEVER uploaded."
         "mac_sync" -> "Local Wi-Fi / Mac App Sync" to
             "What: Syncs groups and completed history directly from your Mac Telegram Uploader app over trusted home Wi-Fi.\n\n" +
-            "How: Leave the URL blank on the same Wi-Fi to auto-discover via Bonjour/mDNS, or enter http://<mac-ip>:8080.\n\n" +
+            "How: Leave the URL blank on the same Wi-Fi to auto-discover via Bonjour/mDNS, or enter http://<mac-ip>:8080. Tap ✕ Clear (or blank the field and tap Sync) anytime to drop a stale saved Mac IP.\n\n" +
             "Security Note: Uses plain HTTP for local LAN discovery/sync — use only on trusted private Wi-Fi or a private VPN (never expose port 8080 to public Wi-Fi/internet)."
-        "themes" -> "Appearance Themes" to
-            "What: Switch between Dark, AMOLED True Black (#000000), Light, and Follow System.\n\n" +
-            "Why: AMOLED #000000 saves OLED battery and reduces glare at night; Light improves outdoor readability."
+        "themes" -> "Appearance Themes & Custom Accent Palette" to
+            "What: Switch between Dark, AMOLED True Black (#000000), Light, and Follow System — plus 6 Accent Color presets or any Custom #HEX color.\n\n" +
+            "Why: AMOLED #000000 saves OLED battery and reduces glare at night; Light improves outdoor readability; custom accents personalize buttons and highlights."
         "active_dock" -> "Keep Active Upload in Sight" to
             "What: Pins a compact live progress bar for the currently uploading file beneath the top stats bar across all 3 tabs and while scrolling.\n\n" +
             "How: Toggle ON/OFF anytime in Settings."
@@ -87,9 +87,20 @@ object HelpCatalog {
         "strict_order" -> "Strict Telegram Delivery Order" to
             "What: When ON, if an item fails and enters Retrying, later queued files wait instead of jumping ahead.\n\n" +
             "How to override: Tap Skip on any retrying item to let later files proceed right away."
-        "cache" -> "Temp Video Cache & Auto-Clear" to
-            "What: Deletes only temporary staged/split copies stored inside the app's private cache folder right after each upload finishes.\n\n" +
-            "Safety: Your phone gallery originals and already-delivered Telegram messages are never touched."
+        "cache" -> "Disk Space Breakdown & Auto-Clear" to
+            "What: Shows exact bytes used by temp splits, protected active uploads, 1.9 GB export temps, HTTP cache, external cache, session reports, SQLite DB, and encrypted prefs.\n\n" +
+            "Why: Helps reclaim space right after big split uploads and see where every byte goes.\n\n" +
+            "Safety: Individual Clear / Vacuum DB buttons and session-end auto-sweep NEVER delete active/paused uploads, Keystore tokens, gallery originals, or delivered Telegram messages."
+        "transport_modes" -> "Upload Transport Modes (Full vs Lite)" to
+            "What: Choose one active delivery path at a time:\n" +
+            "• Native MTProto (Full arm64-v8a APK only, default): Direct phone-to-Telegram uploads up to 2 GB (1.9 GB safe cap) using TDLib with Bot or Phone OTP + 2FA login (Keystore-encrypted api_id, api_hash & DB key).\n" +
+            "• Public Bot API (≤ 48 MB): Works anywhere; tuned 512 KB/1 MB buffer + 1–3x parallel parts when Strict Order is OFF. Telegram hard-caps public Bot API at 50 MB.\n" +
+            "• Mac Relay (≤ 1.9 GB): Streams straight to your Mac Uploader over Wi-Fi/Tailscale, then polls Mac for final Telegram #msg ID.\n" +
+            "• Local Bot API Server (≤ 2 GB): Connects to your self-hosted telegram-bot-api server (trusted LAN/VPN only)."
+        "notifications" -> "Notifications History & Telegram Bot Push" to
+            "What: Stores the latest 500 redacted events (File Done, Session Done, Cache Cleared, Errors) locally and can push alerts to your Telegram Bot chat.\n\n" +
+            "How: Press /start once inside your bot chat on Telegram, paste your user ID (or -100... channel ID), pick toggles, tap Save, and test with Test Push.\n\n" +
+            "Privacy: Bot Tokens are always redacted."
         "about" -> "About, Guide, Changes & Tips" to
             "What: Shows live Version + Build, creator attribution, the full in-app End-User Guide, Recent Changes, Version History, and practical Tips & Tricks."
         else -> "Help" to "Plain-English guidance for this section."
@@ -169,9 +180,9 @@ fun UserGuideDialog(
                     body = "• Pick Photos/Videos, Browse Files, or share directly from your Gallery/File Manager via Android Share Sheet.\n" +
                         "• Sort Order chips (#1, #2, #3...) sort files before queueing: As Added, Date ↑/↓, A → Z, Z → A, Size ↑/↓.\n" +
                         "• Destination dropdown remembers your last chat. Add manual IDs (-100... or @channel), Remove hidden items, or Restore Hidden Groups anytime.\n" +
-                        "• Duplicate Scanner & Auto-Skip prevent re-uploading files already delivered (including synced Mac history).\n" +
+                        "• Duplicate Scanner & Auto-Skip prevent re-uploading files already delivered (including synced Mac history, parent SHA-256 split-set matches even if renamed, and legacy .part001..N total-size matches). Tracked split sets persist even after Clear Finished. Deleted a file inside Telegram? Tap ↻ Forget / Allow Re-upload (Upload/Queue/Duplicate Scanner) or let Full APK TDLib verify live via getMessage (404s unlock automatically).\n" +
                         "• Original File/Document keeps uncompressed bytes (photos > 10 MB, HEIC/RAW, or > 10,000 px route automatically).\n" +
-                        "• Auto-Split: 48 MB mode splits large files for Phone Bot API's 50 MB cap (playable MP4 segments or .partNNN chunks + RESTORE_INFO.txt SHA-256). 1.9 GB Export saves parts to Downloads/TelegramUploader for Mac/Desktop.\n" +
+                        "• Auto-Split: 48 MB mode splits large files for Phone Bot API's 50 MB cap (playable MP4 segments or .partNNN chunks + RESTORE_INFO.txt SHA-256). Splitting, SHA-256 hashing & joining now run in the background, so switching tabs never cancels prep — live progress shows in the inline banner and pinned top bar. 1.9 GB Export saves parts to Downloads/TelegramUploader for Mac/Desktop.\n" +
                         "• Lossless audio support (.mp3/.m4a/.flac/.wav/.ogg/.opus/.aac/.wma/.aiff/.alac) — zero compression or re-encoding.\n" +
                         "• 🧩 Join Downloaded Split Parts rebuilds .part001/.part002 + RESTORE_INFO.txt into Downloads/TelegramUploader/Joined with SHA-256 check.\n" +
                         "• Videos stream inline automatically."
@@ -179,7 +190,7 @@ fun UserGuideDialog(
                 HorizontalDivider(color = TelegramBorder, thickness = 1.dp)
                 GuideSection(
                     heading = "4. Queue, QoS, Filters & Reports",
-                    body = "• Top pinned bar & optional active mini-bar keep progress visible across all tabs.\n" +
+                    body = "• Top pinned bar & optional active mini-bar keep live progress, upload speed (MB/s), and ETA visible across all tabs (plus in Compact/Card Queue rows and the notification bar).\n" +
                         "• Pause / Resume individual items or Pause All / Resume All anytime.\n" +
                         "• Cancel Queued removes waiting/retrying items safely without deleting delivered Telegram files.\n" +
                         "• QoS chips (∞ Max, 1, 2, 5, 10 MB/s, or Custom MB/s) throttle upload speed live.\n" +
@@ -191,20 +202,26 @@ fun UserGuideDialog(
                 GuideSection(
                     heading = "5. Sync Between Android & Mac",
                     body = "• Private Telegram Cloud Sync (No Wi-Fi needed): Add your bot as Admin (Post, Edit & Pin) to 1 private channel/group, enter its -100... ID in Settings, and tap Save & Sync. Your Bot Token is NEVER uploaded.\n" +
-                        "• Local Wi-Fi Mac Sync: Keep URL blank on trusted home Wi-Fi to auto-discover your Mac app, or enter http://<mac-ip>:8080. Do not use plain HTTP sync on untrusted public Wi-Fi."
+                        "• Local Wi-Fi Mac Sync: Keep URL blank on trusted home Wi-Fi to auto-discover your Mac app, or enter http://<mac-ip>:8080. Tap ✕ Clear if your Mac IP changed or stays stale. Do not use plain HTTP sync on untrusted public Wi-Fi."
                 )
                 HorizontalDivider(color = TelegramBorder, thickness = 1.dp)
                 GuideSection(
-                    heading = "6. Themes, Reminders & Privacy",
-                    body = "• Themes: Dark, AMOLED True Black (#000000), Light, or Follow System.\n" +
-                        "• Daily Summary Reminder: Local scheduled notification at your chosen time.\n" +
-                        "• Privacy & Security: Zero telemetry or cloud tracking. Bot Token is encrypted with Android Keystore AES-256-GCM and excluded from Android backups (allowBackup=false). Built-in DoH DNS fallback helps if Private DNS blocks api.telegram.org."
+                    heading = "6. Transport Modes (Full vs Lite), Storage, Alerts & Privacy",
+                    body = "• Two APK flavors (same ID com.telegram.uploader): Full (arm64-v8a + TDLib Native MTProto default, all 4 modes) and Lite (pure Kotlin/Java, 3 modes, zero native .so libs).\n" +
+                        "• Native MTProto (Full APK): Enter api_id & api_hash from my.telegram.org (encrypted in Keystore), sign in with Bot Token OR Phone OTP + 2FA, and upload up to 2 GB (1.9 GB safe cap) directly. Tracks live TDLib file.id progress and clears shared files once queued.\n" +
+                        "• Account Safety: Official TDLib / Bot API / Telethon only. Auth/setup errors fail cleanly on Attempt 1 (no retry loops), and FloodWait/429 responses back off politely. Never share api_id, api_hash, bot token, or sessions.\n" +
+                        "• Mac Relay (≤ 1.9 GB): Streams over trusted Wi-Fi/Tailscale to Mac MTProto and polls /api/tasks/{id} for final delivery & #msg ID.\n" +
+                        "• Cross-Platform Sync: Groups, completed files, and parent_sha256 split sets sync across Mac ↔ Android via Wi-Fi and Private Telegram Cloud Sync.\n" +
+                        "• Disk Space Breakdown & Alerts: Exact bytes per folder (+ Vacuum DB), latest 500 redacted alerts, optional Telegram Bot push (/start in bot chat once first), Dark/AMOLED #000000/Light/System themes & daily reminders."
                 )
                 HorizontalDivider(color = TelegramBorder, thickness = 1.dp)
                 GuideSection(
                     heading = "7. Quick FAQ & Troubleshooting",
-                    body = "• Group not listed? Add the bot to the group, send /start, and tap 🔄 Refresh Groups (or enter its -100... ID + tap + Add).\n" +
-                        "• \"File too big\" error? Keep Auto-Split ON with the 48 MB Phone Bot preset (or use 1.9 GB Export + Mac app for huge files).\n" +
+                    body = "• TDLib \"Chat not found\" (400)? The app now runs GetChat / CreateSupergroupChat / CreateBasicGroupChat automatically. If you signed into TDLib as a Bot and Telegram still returns Chat not found, send 1 message (like \"hi\") inside that group while this app is open so TDLib caches it, confirm the bot is Admin, or switch to Mac Relay / Public Bot API.\n" +
+                        "• Group not listed? Add the bot to the group, send /start, and tap 🔄 Refresh Groups (or enter its -100... ID + tap + Add).\n" +
+                        "• \"File too big\" error? On Public Bot API, keep Auto-Split ON (48 MB); on Full APK Native MTProto, files upload whole up to 1.9 GB.\n" +
+                        "• Large file didn't queue? Check the inline status banner on Upload and \"Last Prep / Upload Event (Redacted)\" in Settings → About.\n" +
+                        "• High temp cache? Unreferenced split/export temp files (>10 min old) auto-clean on app launch, or tap 🧹 Clear Upload Cache in Settings.\n" +
                         "• Uploads pause on locked screen? Set App Battery to Unrestricted in Android Settings and allow Notifications."
                 )
             }

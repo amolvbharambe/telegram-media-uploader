@@ -17,8 +17,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 from telethon import helpers
 
-from .config import UPLOADS_DIR, THUMBS_DIR, load_config, save_config, BASE_DIR
-from . import db, reports
+from .config import UPLOADS_DIR, THUMBS_DIR, DATA_DIR, DB_DIR, SESSIONS_DIR, CONFIG_FILE, load_config, save_config, BASE_DIR
+from . import db, reports, notifications
 from .rate_limiter import rate_limiter
 from .telegram_client import telegram_manager
 from .queue_manager import queue_manager
@@ -146,6 +146,7 @@ class SettingsUpdateRequest(BaseModel):
     max_concurrent_chunks: Optional[int] = None
     parallel_mtproto_sockets: Optional[int] = None
     max_simultaneous_files: Optional[int] = None
+    max_global_rpcs: Optional[int] = None
     speed_limit_mbps: Optional[float] = None
     strict_delivery_order: Optional[bool] = None
     include_filename_in_caption: Optional[bool] = None
@@ -159,6 +160,17 @@ class SettingsUpdateRequest(BaseModel):
     auto_split_large_files: Optional[bool] = None
     split_size_mb: Optional[int] = None
     sync_channel_id: Optional[str] = None
+    notify_chat_id: Optional[str] = None
+    notify_on_file_done: Optional[bool] = None
+    notify_on_session_done: Optional[bool] = None
+    notify_on_cache_cleared: Optional[bool] = None
+    notify_on_error: Optional[bool] = None
+
+class StorageClearRequest(BaseModel):
+    category: str
+
+class TelegramNotifyTestRequest(BaseModel):
+    chat_id: Optional[str] = None
 
 class CloudSyncRequest(BaseModel):
     sync_channel_id: Optional[str] = None
@@ -212,8 +224,18 @@ class DialogSyncItem(BaseModel):
     username: Optional[str] = None
     type: Optional[str] = "group"
 
+class SplitSetSyncItem(BaseModel):
+    target_chat: str
+    parent_sha256: str
+    source_name: str
+    source_size: int = 0
+    total_parts: int = 0
+    first_message_id: Optional[int] = None
+    completed_at: Optional[int] = 0
+
 class SyncDialogsRequest(BaseModel):
     dialogs: List[DialogSyncItem] = []
+    split_sets: List[SplitSetSyncItem] = []
 
 _FASTSTART_VIDEO_EXTS = (".mp4", ".mov", ".m4v")
 
@@ -365,22 +387,25 @@ def _load_creator_profile() -> Dict[str, str]:
 async def get_status():
     auth_status = await telegram_manager.get_status()
     stats = await db.get_dashboard_stats()
+    unread_notifs = await db.count_unread_notifications()
     cfg = load_config()
     return {
         "auth": auth_status,
         "stats": stats,
         "queue_paused": queue_manager.is_queue_paused,
-        "app_version": "1.7.4",
-        "app_build": 11,
+        "unread_notifications": unread_notifs,
+        "app_version": "1.10.0",
+        "app_build": 17,
         "held_task_ids": sorted(queue_manager.get_held_task_ids()),
         "creator": _load_creator_profile(),
         "config": {
             "api_id": bool(cfg.get("api_id")),
             "auth_mode": cfg.get("auth_mode", "bot"),
             "chunk_size_kb": cfg.get("chunk_size_kb", 512),
-            "max_concurrent_chunks": cfg.get("max_concurrent_chunks", 4),
-            "parallel_mtproto_sockets": max(1, min(4, int(cfg.get("parallel_mtproto_sockets", 3)))),
+            "max_concurrent_chunks": max(1, min(24, int(cfg.get("max_concurrent_chunks", 6)))),
+            "parallel_mtproto_sockets": max(1, min(8, int(cfg.get("parallel_mtproto_sockets", 3)))),
             "max_simultaneous_files": max(1, min(4, int(cfg.get("max_simultaneous_files", 1)))),
+            "max_global_rpcs": rate_limiter.get_max_global_rpcs(),
             "speed_limit_mbps": rate_limiter.get_limit_mbps() if rate_limiter.get_limit_mbps() > 0 else float(cfg.get("speed_limit_mbps", 0.0)),
             "strict_delivery_order": bool(cfg.get("strict_delivery_order", True)),
             "include_filename_in_caption": bool(cfg.get("include_filename_in_caption", True)),
@@ -392,7 +417,12 @@ async def get_status():
             "auto_clear_task_cache": bool(cfg.get("auto_clear_task_cache", True)),
             "auto_split_large_files": cfg.get("auto_split_large_files", True),
             "split_size_mb": int(cfg.get("split_size_mb", 1900)),
-            "sync_channel_id": cfg.get("sync_channel_id", "")
+            "sync_channel_id": cfg.get("sync_channel_id", ""),
+            "notify_chat_id": cfg.get("notify_chat_id", ""),
+            "notify_on_file_done": bool(cfg.get("notify_on_file_done", False)),
+            "notify_on_session_done": bool(cfg.get("notify_on_session_done", True)),
+            "notify_on_cache_cleared": bool(cfg.get("notify_on_cache_cleared", True)),
+            "notify_on_error": bool(cfg.get("notify_on_error", True)),
         }
     }
 
@@ -470,19 +500,21 @@ async def cloud_sync(req: Optional[CloudSyncRequest] = None):
 
 @app.get("/api/mobile/sync")
 async def mobile_sync():
-    """Exports active dialogs, migration mappings, and completed file signatures so mobile stays in sync."""
+    """Exports active dialogs, migration mappings, completed file signatures, and split_sets so mobile stays in sync."""
     dialogs = await telegram_manager.get_dialogs()
     signatures = await db.get_completed_signatures_for_sync()
     migrations = await db.get_dialog_migrations()
+    split_sets = await db.get_completed_split_sets_for_sync()
     return {
         "dialogs": dialogs,
         "completed_files": signatures,
         "migrations": migrations,
+        "split_sets": split_sets,
     }
 
 @app.post("/api/dialogs/sync")
 async def sync_dialogs(req: SyncDialogsRequest):
-    """Merges dialogs discovered on mobile with Mac's DB (respecting hidden IDs) and returns full sync payload."""
+    """Merges dialogs and parent_sha256 split sets discovered on mobile with Mac's DB and returns full sync payload."""
     hidden_ids = await db.get_hidden_dialog_ids()
     existing = {str(d["id"]) for d in await db.get_known_dialogs()}
     migrations = await db.get_dialog_migrations()
@@ -500,13 +532,17 @@ async def sync_dialogs(req: SyncDialogsRequest):
                 item.type or "group",
                 unhide=False,
             )
+    if req.split_sets:
+        await db.upsert_completed_split_sets([s.model_dump() for s in req.split_sets])
     dialogs = await telegram_manager.get_dialogs()
     signatures = await db.get_completed_signatures_for_sync()
+    split_sets = await db.get_completed_split_sets_for_sync()
     return {
         "success": True,
         "dialogs": dialogs,
         "completed_files": signatures,
         "migrations": migrations,
+        "split_sets": split_sets,
     }
 
 @app.post("/api/check-duplicates")
@@ -1082,6 +1118,18 @@ async def _enqueue_prepared_parts(
                 binary_parts,
                 Path(binary_parts[0]["path"]).parent,
             )
+            parent_sha = str(info_meta.get("joined_sha256") or "").strip().lower()
+            if parent_sha:
+                binary_names = {p["file_name"] for p in binary_parts}
+                binary_task_ids = [t["id"] for t in created if t and t.get("file_name") in binary_names]
+                total_src_bytes = sum(int(p.get("file_size") or 0) for p in binary_parts)
+                await db.attach_split_set_metadata(
+                    task_ids=binary_task_ids,
+                    parent_sha256=parent_sha,
+                    split_total_parts=len(binary_parts),
+                    source_name=src_name,
+                    source_size=total_src_bytes,
+                )
             info_size = int(info_meta["file_size"])
             seq_val = (int(sequence_order) * 100 + len(parts) + 1) if sequence_order else 0
             info_task_id = await db.create_task(
@@ -1574,6 +1622,23 @@ async def skip_task_hold(task_id: int):
         raise HTTPException(status_code=404, detail="Task not found")
     return {"success": True, "task_id": task_id}
 
+@app.post("/api/tasks/{task_id}/forget")
+async def forget_completed_task(task_id: int):
+    """Clears local completion records for a finished task so a deleted-in-Telegram file can be re-uploaded."""
+    task = await db.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    if task.get("status") != "completed":
+        raise HTTPException(status_code=400, detail="Only completed tasks can be forgotten.")
+    removed = await db.forget_completed_record(
+        target_chat=str(task.get("target_chat") or ""),
+        file_name=str(task.get("file_name") or ""),
+        file_size=int(task.get("file_size") or 0),
+        message_id=task.get("message_id"),
+        parent_sha256=str(task.get("parent_sha256") or ""),
+    )
+    return {"success": True, "task_id": task_id, "removed_count": removed}
+
 @app.post("/api/qos")
 async def set_qos_limit(req: QosUpdateRequest):
     mbps = queue_manager.set_speed_limit_mbps(req.speed_limit_mbps)
@@ -1860,6 +1925,14 @@ async def clear_upload_cache(req: Optional[ClearCacheRequest] = None):
 
     updated_stats = await get_cache_stats()
     logger.info(f"Cleared upload cache: deleted {deleted_files} files ({freed_bytes} bytes freed)")
+    if freed_bytes > 0 or deleted_files > 0:
+        await notifications.emit_notification(
+            event_type="cache_cleared",
+            title="🧹 Upload Cache Cleared",
+            body=f"Freed {notifications.format_bytes_short(freed_bytes)} across {deleted_files} temporary file(s).",
+            level="info",
+            broadcast_fn=queue_manager.broadcast,
+        )
     return {
         "success": True,
         "deleted_files_count": deleted_files,
@@ -1867,6 +1940,299 @@ async def clear_upload_cache(req: Optional[ClearCacheRequest] = None):
         "skipped_protected_count": len(uploads_scan["protected"]),
         "stats": updated_stats,
     }
+
+def _dir_size_and_count(path: Path) -> Tuple[int, int]:
+    total_bytes = 0
+    total_files = 0
+    if not path.exists():
+        return 0, 0
+    if path.is_file():
+        try:
+            return path.stat().st_size, 1
+        except OSError:
+            return 0, 0
+    for item in path.rglob("*"):
+        if item.is_file():
+            try:
+                total_bytes += item.stat().st_size
+                total_files += 1
+            except OSError:
+                continue
+    return total_bytes, total_files
+
+def _find_log_files() -> List[Path]:
+    candidates = [
+        DATA_DIR.parent / "backend.log",
+        DATA_DIR / "windows_launcher.log",
+        BASE_DIR / "backend.log",
+    ]
+    seen = set()
+    out: List[Path] = []
+    for c in candidates:
+        try:
+            rp = c.resolve()
+            if rp in seen:
+                continue
+            if c.exists() and c.is_file():
+                seen.add(rp)
+                out.append(c)
+        except OSError:
+            continue
+    return out
+
+@app.get("/api/storage/breakdown")
+async def get_storage_breakdown():
+    """Returns exact byte breakdown across every folder/file owned by this app."""
+    protected_paths = await db.get_protected_upload_paths()
+    uploads_scan = await asyncio.to_thread(_scan_cache_directory, UPLOADS_DIR, protected_paths)
+    thumbs_scan = await asyncio.to_thread(_scan_cache_directory, THUMBS_DIR, set())
+    db_bytes, db_files = await asyncio.to_thread(_dir_size_and_count, DB_DIR)
+    reports_dir = reports.get_reports_dir()
+    reports_bytes, reports_files = await asyncio.to_thread(_dir_size_and_count, reports_dir)
+    sessions_bytes, sessions_files = await asyncio.to_thread(_dir_size_and_count, SESSIONS_DIR)
+    config_bytes = CONFIG_FILE.stat().st_size if CONFIG_FILE.exists() else 0
+
+    log_files = _find_log_files()
+    logs_bytes = 0
+    for lf in log_files:
+        try:
+            logs_bytes += lf.stat().st_size
+        except OSError:
+            pass
+
+    venv_dir = DATA_DIR.parent / "venv"
+    venv_bytes, venv_files = (0, 0)
+    if venv_dir.exists() and venv_dir.is_dir():
+        venv_bytes, venv_files = await asyncio.to_thread(_dir_size_and_count, venv_dir)
+
+    disk_free = 0
+    disk_total = 0
+    try:
+        usage = shutil.disk_usage(str(DATA_DIR))
+        disk_free = usage.free
+        disk_total = usage.total
+    except OSError:
+        pass
+
+    data_total = (
+        uploads_scan["reclaimable_bytes"]
+        + uploads_scan["protected_bytes"]
+        + thumbs_scan["reclaimable_bytes"]
+        + db_bytes
+        + reports_bytes
+        + sessions_bytes
+        + config_bytes
+        + logs_bytes
+    )
+    return {
+        "data_dir": str(DATA_DIR),
+        "disk_free_bytes": disk_free,
+        "disk_total_bytes": disk_total,
+        "data_total_bytes": data_total,
+        "grand_total_bytes": data_total + venv_bytes,
+        "reclaimable_bytes": uploads_scan["reclaimable_bytes"] + thumbs_scan["reclaimable_bytes"] + reports_bytes + logs_bytes,
+        "categories": [
+            {
+                "key": "uploads",
+                "label": "Staged Upload Cache (Reclaimable)",
+                "path": str(UPLOADS_DIR),
+                "bytes": uploads_scan["reclaimable_bytes"],
+                "count": len(uploads_scan["reclaimable"]),
+                "clearable": uploads_scan["reclaimable_bytes"] > 0,
+            },
+            {
+                "key": "uploads_protected",
+                "label": "Active / Paused Queue Files (Protected)",
+                "path": str(UPLOADS_DIR),
+                "bytes": uploads_scan["protected_bytes"],
+                "count": len(uploads_scan["protected"]),
+                "clearable": False,
+            },
+            {
+                "key": "thumbs",
+                "label": "Thumbnail Previews",
+                "path": str(THUMBS_DIR),
+                "bytes": thumbs_scan["reclaimable_bytes"],
+                "count": len(thumbs_scan["reclaimable"]),
+                "clearable": thumbs_scan["reclaimable_bytes"] > 0,
+            },
+            {
+                "key": "reports",
+                "label": "Session Reports (.txt/.csv/.json)",
+                "path": str(reports_dir),
+                "bytes": reports_bytes,
+                "count": reports_files,
+                "clearable": reports_files > 0,
+            },
+            {
+                "key": "logs",
+                "label": "Engine Logs",
+                "path": str(log_files[0]) if log_files else str(DATA_DIR),
+                "bytes": logs_bytes,
+                "count": len(log_files),
+                "clearable": logs_bytes > 0,
+            },
+            {
+                "key": "db",
+                "label": "SQLite Database & History (VACUUM safe)",
+                "path": str(DB_DIR),
+                "bytes": db_bytes,
+                "count": db_files,
+                "clearable": db_bytes > 0,
+                "action_label": "Vacuum DB",
+            },
+            {
+                "key": "sessions",
+                "label": "Telegram Auth Session (Protected)",
+                "path": str(SESSIONS_DIR),
+                "bytes": sessions_bytes,
+                "count": sessions_files,
+                "clearable": False,
+            },
+            {
+                "key": "config",
+                "label": "App Settings (config.json, Protected)",
+                "path": str(CONFIG_FILE),
+                "bytes": config_bytes,
+                "count": 1 if CONFIG_FILE.exists() else 0,
+                "clearable": False,
+            },
+            *(
+                [{
+                    "key": "venv",
+                    "label": "Standalone Python Runtime (venv, Required)",
+                    "path": str(venv_dir),
+                    "bytes": venv_bytes,
+                    "count": venv_files,
+                    "clearable": False,
+                }]
+                if venv_bytes > 0 else []
+            ),
+        ],
+    }
+
+@app.post("/api/storage/clear")
+async def clear_storage_category(req: StorageClearRequest):
+    """Safely clears one storage category without touching auth sessions, config, or active queue files."""
+    cat = (req.category or "").strip().lower()
+    freed_bytes = 0
+    deleted_count = 0
+    message = ""
+
+    if cat in ("uploads", "thumbs", "cache"):
+        if cat == "cache":
+            res = await clear_upload_cache(ClearCacheRequest(include_thumbs=True))
+            return {"success": True, "category": cat, "freed_bytes": res["freed_bytes"], "deleted_count": res["deleted_files_count"], "message": f"Cleared upload & thumbnail cache ({notifications.format_bytes_short(res['freed_bytes'])} freed)."}
+        if cat == "uploads":
+            protected_paths = await db.get_protected_upload_paths()
+            scan = _scan_cache_directory(UPLOADS_DIR, protected_paths)
+            for item in scan["reclaimable"]:
+                try:
+                    sz = item.stat().st_size
+                    item.unlink()
+                    freed_bytes += sz
+                    deleted_count += 1
+                except OSError:
+                    pass
+            for sub in sorted(UPLOADS_DIR.rglob("*"), reverse=True):
+                if sub.is_dir():
+                    try:
+                        sub.rmdir()
+                    except OSError:
+                        pass
+            message = f"Cleared {deleted_count} staged upload file(s) ({notifications.format_bytes_short(freed_bytes)} freed)."
+        else:
+            scan = _scan_cache_directory(THUMBS_DIR, set())
+            for item in scan["reclaimable"]:
+                try:
+                    sz = item.stat().st_size
+                    item.unlink()
+                    freed_bytes += sz
+                    deleted_count += 1
+                except OSError:
+                    pass
+            message = f"Cleared {deleted_count} thumbnail preview(s) ({notifications.format_bytes_short(freed_bytes)} freed)."
+    elif cat == "reports":
+        rdir = reports.get_reports_dir()
+        for fp in list(rdir.glob("session_*.*")):
+            if fp.is_file() and fp.suffix in (".txt", ".csv", ".json"):
+                try:
+                    sz = fp.stat().st_size
+                    fp.unlink()
+                    freed_bytes += sz
+                    deleted_count += 1
+                except OSError:
+                    pass
+        message = f"Cleared {deleted_count} session report file(s) ({notifications.format_bytes_short(freed_bytes)} freed)."
+    elif cat == "logs":
+        for lf in _find_log_files():
+            try:
+                sz = lf.stat().st_size
+                with open(lf, "w", encoding="utf-8"):
+                    pass
+                freed_bytes += sz
+                deleted_count += 1
+            except OSError:
+                pass
+        message = f"Truncated {deleted_count} engine log file(s) ({notifications.format_bytes_short(freed_bytes)} freed)."
+    elif cat == "vacuum_db" or cat == "db":
+        vac = await db.vacuum_db()
+        freed_bytes = vac["freed_bytes"]
+        message = f"Database compacted via VACUUM ({notifications.format_bytes_short(freed_bytes)} reclaimed; history preserved)."
+    else:
+        raise HTTPException(status_code=400, detail=f"Category '{cat}' cannot be cleared safely.")
+
+    await notifications.emit_notification(
+        event_type="cache_cleared",
+        title="🧹 Storage Cleaned",
+        body=message,
+        level="info",
+        broadcast_fn=queue_manager.broadcast,
+    )
+    return {"success": True, "category": cat, "freed_bytes": freed_bytes, "deleted_count": deleted_count, "message": message}
+
+@app.get("/api/notifications")
+async def get_notifications(limit: int = Query(100), unread_only: bool = Query(False)):
+    items = await db.list_notifications(limit=limit, unread_only=unread_only)
+    unread = await db.count_unread_notifications()
+    return {"notifications": items, "unread_count": unread}
+
+@app.post("/api/notifications/read-all")
+async def read_all_notifications():
+    updated = await db.mark_all_notifications_read()
+    return {"success": True, "marked_read": updated, "unread_count": 0}
+
+@app.delete("/api/notifications")
+async def delete_all_notifications():
+    deleted = await db.clear_notifications()
+    return {"success": True, "deleted_count": deleted, "unread_count": 0}
+
+@app.post("/api/notifications/test-telegram")
+async def test_telegram_notification(req: Optional[TelegramNotifyTestRequest] = None):
+    cfg = load_config()
+    chat_id = ((req.chat_id if req and req.chat_id else "") or str(cfg.get("notify_chat_id") or "")).strip()
+    bot_token = str(cfg.get("bot_token") or "").strip()
+    if not bot_token:
+        raise HTTPException(status_code=400, detail="Connect your Bot Token first in Telegram Authentication.")
+    if not chat_id:
+        raise HTTPException(status_code=400, detail="Enter a Notification Chat ID (your user ID after pressing /start in the bot chat, or a -100... channel ID).")
+    ok, info = await asyncio.to_thread(
+        notifications.send_telegram_bot_message,
+        bot_token,
+        chat_id,
+        "🔔 Telegram Media Uploader (v1.10.0 Build 17): Test notification delivered!",
+    )
+    if not ok:
+        raise HTTPException(status_code=400, detail=f"Telegram push failed: {info}")
+    save_config({"notify_chat_id": chat_id})
+    await db.add_notification(
+        event_type="test",
+        title="🔔 Test Telegram Push Sent",
+        body=f"Delivered test alert to chat {chat_id}.",
+        level="success",
+        telegram_sent=True,
+    )
+    return {"success": True, "message": "Test notification sent to Telegram bot chat!"}
 
 @app.get("/api/settings")
 async def get_settings():
@@ -1877,14 +2243,18 @@ async def get_settings():
 async def update_settings(req: SettingsUpdateRequest):
     updates = {k: v for k, v in req.model_dump().items() if v is not None}
     if "parallel_mtproto_sockets" in updates:
-        updates["parallel_mtproto_sockets"] = max(1, min(4, int(updates["parallel_mtproto_sockets"])))
+        updates["parallel_mtproto_sockets"] = max(1, min(8, int(updates["parallel_mtproto_sockets"])))
     if "max_concurrent_chunks" in updates:
-        updates["max_concurrent_chunks"] = max(1, min(12, int(updates["max_concurrent_chunks"])))
+        updates["max_concurrent_chunks"] = max(1, min(24, int(updates["max_concurrent_chunks"])))
     if "max_simultaneous_files" in updates:
         updates["max_simultaneous_files"] = max(1, min(4, int(updates["max_simultaneous_files"])))
+    if "max_global_rpcs" in updates:
+        updates["max_global_rpcs"] = rate_limiter.set_max_global_rpcs(int(updates["max_global_rpcs"]))
     if "speed_limit_mbps" in updates:
         updates["speed_limit_mbps"] = max(0.0, float(updates["speed_limit_mbps"]))
         rate_limiter.set_limit_mbps(updates["speed_limit_mbps"])
+    if "notify_chat_id" in updates:
+        updates["notify_chat_id"] = str(updates["notify_chat_id"]).strip()
     saved = save_config(updates)
     return {"success": True, "settings": saved}
 

@@ -177,6 +177,18 @@ const HELP_TOPICS = {
   about_rules: {
     title: "About, Tips & Standards",
     body: "<strong>Includes:</strong> Live Version + Build, creator attribution loaded from your local developer profile, Recent Changes, Version History, Tips &amp; Tricks, and plain-English ? Help."
+  },
+  notifications: {
+    title: "Notifications & Telegram Bot Push",
+    body: "<strong>What:</strong> Saves the latest 500 redacted events (uploads, session done, cache cleared, errors) in local SQLite and optionally pushes alerts to your Telegram Bot chat or channel.<br><strong>How:</strong> Press <code>/start</code> once inside your bot chat, enter your Telegram User ID (or <code>-100...</code> channel ID), pick event toggles, save, and tap <strong>Test Bot Push</strong>.<br><strong>Privacy:</strong> Bot Tokens are automatically redacted and never included in alert logs."
+  },
+  storage_breakdown: {
+    title: "Disk Space Breakdown & Safe Cleanup",
+    body: "<strong>What:</strong> Shows exact bytes used across uploads, active queue (protected), thumbnails, session reports, logs, SQLite DB, auth sessions, config, and macOS <code>venv/</code>.<br><strong>Safety:</strong> Individual buttons never delete active/queued uploads, auth sessions, config.json, or original folders on disk. <strong>Vacuum DB</strong> compacts unused SQLite space while preserving all history."
+  },
+  speed_tuning: {
+    title: "MTProto Speed Tuning",
+    body: "<strong>What:</strong> Controls parallel chunk workers (<code>1–24</code>), TCP sockets per file (<code>1–8</code>), and global in-flight chunk RPCs (<code>4–24</code>).<br><strong>Why:</strong> On high-latency links (~250 ms ping), raising Global RPCs from 12 to 16–24 multiplies throughput.<br><strong>Risk:</strong> Too high may trigger Telegram FloodWaits; the engine automatically pauses and backs off safely."
   }
 };
 
@@ -1135,14 +1147,18 @@ async function checkStatus() {
     }
     const engineSubEl = document.getElementById("stat-engine-sub");
     if (engineSubEl) {
-      const sockCount = Math.max(1, Math.min(4, Number(data.config?.parallel_mtproto_sockets || 3)));
+      const sockCount = Math.max(1, Math.min(8, Number(data.config?.parallel_mtproto_sockets || 3)));
       const fileCount = Math.max(1, Math.min(4, Number(data.config?.max_simultaneous_files || 1)));
+      const globalRpcs = Math.max(4, Math.min(24, Number(data.config?.max_global_rpcs || 12)));
       const qosMbps = Number(data.config?.speed_limit_mbps || 0);
       const sockLabel = sockCount > 1 ? `${sockCount}x sockets` : "1x socket";
       const fileLabel = fileCount > 1 ? ` • ${fileCount} files` : "";
       const qosLabel = qosMbps > 0 ? ` • QoS ${qosMbps} MB/s` : "";
-      const verLabel = data.app_version ? `v${data.app_version}${data.app_build ? ` (Build ${data.app_build})` : ""}` : "v1.7.4 (Build 11)";
-      engineSubEl.innerText = `${sockLabel}${fileLabel}${qosLabel} • ${verLabel}`;
+      const verLabel = data.app_version ? `v${data.app_version}${data.app_build ? ` (Build ${data.app_build})` : ""}` : "v1.10.0 (Build 17)";
+      engineSubEl.innerText = `${sockLabel} • ${globalRpcs} RPCs${fileLabel}${qosLabel} • ${verLabel}`;
+    }
+    if (typeof data.unread_notifications === "number") {
+      updateNotificationBadge(data.unread_notifications);
     }
     if (Array.isArray(data.held_task_ids)) {
       heldTaskIds = new Set(data.held_task_ids.map(x => Number(x)));
@@ -1902,6 +1918,8 @@ function createTaskCardHtml(t) {
   }
   if (t.status !== "completed" && t.status !== "cancelled") {
     actionsHtml += `<button class="btn btn-danger btn-sm" onclick="deleteTask(${t.id})">✕ Cancel</button>`;
+  } else if (t.status === "completed") {
+    actionsHtml += `<button class="btn btn-secondary btn-sm" style="color: var(--text-muted);" onclick="forgetTask(${t.id})" title="Forget local completion record so a file deleted in Telegram can be re-uploaded">↻ Forget…</button>`;
   }
 
   // Auto-resume / order-hold notice
@@ -2013,6 +2031,14 @@ function handleWsEvent(msg) {
     if (d.waiting) heldTaskIds.add(tid);
     else heldTaskIds.delete(tid);
     renderTasks();
+  } else if (type === "notification") {
+    if (typeof d.unread_count === "number") updateNotificationBadge(d.unread_count);
+    if (d.notification && d.notification.title) {
+      const lvl = d.notification.level === "error" ? "error" : (d.notification.level === "warning" ? "warning" : (d.notification.level === "success" ? "success" : "info"));
+      showToast(`${d.notification.title}${d.notification.body ? ` — ${d.notification.body}` : ""}`, lvl);
+    }
+  } else if (type === "cache_updated") {
+    loadCacheStats();
   } else if (type === "task_started" || type === "task_queued" || type === "task_completed" || type === "task_retrying" || type === "task_failed" || type === "task_paused" || type === "task_resumed" || type === "task_cancelled" || type === "queue_cancelled_queued" || type === "task_order_skipped") {
     fetchTasks();
     checkStatus();
@@ -2160,8 +2186,14 @@ async function loadCacheStats() {
     const thEl = document.getElementById("cache-thumbs-size");
     const prEl = document.getElementById("cache-protected-size");
     const totEl = document.getElementById("cache-total-size");
+    const dirEl = document.getElementById("cache-data-folder");
     const queueBtn = document.getElementById("btn-queue-clear-cache");
     const clearBtn = document.getElementById("btn-clear-cache");
+
+    if (dirEl && s.uploads_dir) {
+      dirEl.innerText = String(s.uploads_dir).replace(/[\\/]+uploads[\\/]*$/, "");
+      dirEl.title = s.uploads_dir;
+    }
 
     if (upEl) upEl.innerText = `${formatBytes(s.uploads_bytes)} (${s.uploads_count} file${s.uploads_count === 1 ? '' : 's'})`;
     if (thEl) thEl.innerText = `${formatBytes(s.thumbs_bytes)} (${s.thumbs_count} file${s.thumbs_count === 1 ? '' : 's'})`;
@@ -2178,9 +2210,174 @@ async function loadCacheStats() {
         ? `🧹 Clear Upload Cache (${formatBytes(s.reclaimable_bytes)})`
         : "🧹 Upload Cache Clean (0 B)";
     }
+    loadStorageBreakdown();
     return s;
   } catch (e) {
     console.error("Failed to fetch cache stats:", e);
+  }
+}
+
+async function loadStorageBreakdown() {
+  const listEl = document.getElementById("storage-breakdown-list");
+  const freeEl = document.getElementById("storage-disk-free");
+  const totalEl = document.getElementById("storage-grand-total");
+  if (!listEl) return;
+  try {
+    const res = await fetch("/api/storage/breakdown");
+    if (!res.ok) return;
+    const data = await res.json();
+    const cats = data.categories || [];
+    listEl.innerHTML = cats.map(c => {
+      const actionLabel = c.action_label || "Clear";
+      const clearBtn = c.clearable
+        ? `<button type="button" class="btn btn-secondary btn-sm" style="padding:1px 7px;font-size:0.68rem;" onclick="clearStorageCategory('${escapeHtml(c.key)}', '${escapeHtml(c.label)}')">${escapeHtml(actionLabel)}</button>`
+        : `<span style="font-size:0.68rem;color:var(--text-muted);">${c.bytes > 0 ? "Protected" : "Empty"}</span>`;
+      return `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
+          <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(c.path || '')}">${escapeHtml(c.label)}</span>
+          <div style="display:flex;align-items:center;gap:0.45rem;flex-shrink:0;">
+            <strong style="color:var(--text-primary);">${formatBytes(c.bytes)}</strong>
+            ${clearBtn}
+          </div>
+        </div>`;
+    }).join("");
+    if (freeEl) freeEl.innerText = `Free disk: ${formatBytes(data.disk_free_bytes || 0)}`;
+    if (totalEl) totalEl.innerText = `App total: ${formatBytes(data.grand_total_bytes || 0)}`;
+  } catch (e) {
+    console.warn("Storage breakdown failed:", e);
+  }
+}
+
+async function clearStorageCategory(category, label) {
+  const isVacuum = category === "db" || category === "vacuum_db";
+  const verb = isVacuum ? "Compact (VACUUM)" : "Clear";
+  if (!confirm(`${verb} "${label}"?\n\nActive uploads, auth sessions, config.json, and original files on disk are never touched.`)) {
+    return;
+  }
+  try {
+    const res = await fetch("/api/storage/clear", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ category: isVacuum ? "vacuum_db" : category })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Cleanup failed");
+    showToast(data.message || "Storage updated.", "success");
+    await loadCacheStats();
+  } catch (e) {
+    showToast(`Cleanup failed: ${e.message}`, "error");
+  }
+}
+
+function updateNotificationBadge(count) {
+  const badge = document.getElementById("notif-unread-badge");
+  if (!badge) return;
+  const n = Number(count || 0);
+  if (n > 0) {
+    badge.style.display = "inline-block";
+    badge.innerText = n > 99 ? "99+" : String(n);
+  } else {
+    badge.style.display = "none";
+  }
+}
+
+async function openNotificationsModal() {
+  const modal = document.getElementById("notifications-modal");
+  const body = document.getElementById("notifications-modal-body");
+  if (!modal || !body) return;
+  modal.style.display = "flex";
+  body.innerHTML = "Loading notifications...";
+  try {
+    const res = await fetch("/api/notifications?limit=150");
+    const data = await res.json();
+    const list = data.notifications || [];
+    updateNotificationBadge(data.unread_count || 0);
+    if (list.length === 0) {
+      body.innerHTML = `<div style="padding:1.25rem;text-align:center;color:var(--text-muted);">No notifications yet. Completed uploads, session summaries, cache clears, and errors will appear here.</div>`;
+      return;
+    }
+    body.innerHTML = list.map(n => {
+      const border = n.level === "error" ? "var(--accent-red)" : (n.level === "warning" ? "var(--accent-amber)" : (n.level === "success" ? "var(--accent-green)" : "var(--tg-blue)"));
+      const ts = n.created_at ? new Date(n.created_at).toLocaleString() : "";
+      const tgTag = n.telegram_sent ? ` • 📨 Sent to Telegram` : "";
+      const unreadDot = !n.is_read ? `<span style="color:var(--accent-red);font-weight:700;">● </span>` : "";
+      return `
+        <div style="background:var(--bg-secondary);border:1px solid var(--border-color);border-left:3px solid ${border};border-radius:6px;padding:0.55rem 0.75rem;">
+          <div style="font-weight:600;color:var(--text-primary);">${unreadDot}${escapeHtml(n.title || "")}</div>
+          <div style="font-size:0.78rem;color:var(--text-secondary);margin-top:2px;">${escapeHtml(n.body || "")}</div>
+          <div style="font-size:0.69rem;color:var(--text-muted);margin-top:3px;">${escapeHtml(ts)}${tgTag}</div>
+        </div>`;
+    }).join("");
+  } catch (e) {
+    body.innerHTML = `<div style="color:var(--accent-red);">Failed to load notifications: ${escapeHtml(e.message)}</div>`;
+  }
+}
+
+function closeNotificationsModal() {
+  const modal = document.getElementById("notifications-modal");
+  if (modal) modal.style.display = "none";
+}
+
+async function markAllNotificationsRead() {
+  try {
+    await fetch("/api/notifications/read-all", { method: "POST" });
+    updateNotificationBadge(0);
+    openNotificationsModal();
+  } catch (e) {
+    showToast(e.message, "error");
+  }
+}
+
+async function clearAllNotifications() {
+  if (!confirm("Clear all saved in-app notifications?")) return;
+  try {
+    await fetch("/api/notifications", { method: "DELETE" });
+    updateNotificationBadge(0);
+    openNotificationsModal();
+    showToast("Notifications cleared.", "info");
+  } catch (e) {
+    showToast(e.message, "error");
+  }
+}
+
+async function saveNotificationSettings() {
+  const updates = {
+    notify_chat_id: (document.getElementById("setting-notify-chat-id")?.value || "").trim(),
+    notify_on_file_done: Boolean(document.getElementById("setting-notify-file-done")?.checked),
+    notify_on_session_done: Boolean(document.getElementById("setting-notify-session-done")?.checked ?? true),
+    notify_on_cache_cleared: Boolean(document.getElementById("setting-notify-cache-cleared")?.checked ?? true),
+    notify_on_error: Boolean(document.getElementById("setting-notify-error")?.checked ?? true)
+  };
+  try {
+    const res = await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(updates)
+    });
+    if (!res.ok) throw new Error("Failed to save alert settings");
+    showToast("Notification & Telegram push settings saved!", "success");
+  } catch (e) {
+    showToast(e.message, "error");
+  }
+}
+
+async function testTelegramNotification() {
+  const chatId = (document.getElementById("setting-notify-chat-id")?.value || "").trim();
+  if (!chatId) {
+    showToast("Enter your Telegram Notification Chat ID first (press /start in bot chat once).", "warning");
+    return;
+  }
+  try {
+    const res = await fetch("/api/notifications/test-telegram", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Test push failed");
+    showToast(data.message || "Test notification sent!", "success");
+  } catch (e) {
+    showToast(e.message, "error");
   }
 }
 
@@ -2500,12 +2697,26 @@ async function loadSettings() {
     if (s.max_concurrent_chunks) document.getElementById("setting-concurrent").value = s.max_concurrent_chunks;
     if (s.parallel_mtproto_sockets !== undefined) {
       const sockEl = document.getElementById("setting-parallel-sockets");
-      if (sockEl) sockEl.value = Math.max(1, Math.min(4, parseInt(s.parallel_mtproto_sockets) || 3));
+      if (sockEl) sockEl.value = Math.max(1, Math.min(8, parseInt(s.parallel_mtproto_sockets) || 3));
+    }
+    if (s.max_global_rpcs !== undefined) {
+      const rpcEl = document.getElementById("setting-max-global-rpcs");
+      if (rpcEl) rpcEl.value = Math.max(4, Math.min(24, parseInt(s.max_global_rpcs) || 12));
     }
     if (s.max_simultaneous_files !== undefined) {
       const simEl = document.getElementById("setting-simultaneous-files");
       if (simEl) simEl.value = Math.max(1, Math.min(4, parseInt(s.max_simultaneous_files) || 1));
     }
+    const nChat = document.getElementById("setting-notify-chat-id");
+    if (nChat && s.notify_chat_id !== undefined) nChat.value = s.notify_chat_id || "";
+    const nFile = document.getElementById("setting-notify-file-done");
+    if (nFile && s.notify_on_file_done !== undefined) nFile.checked = Boolean(s.notify_on_file_done);
+    const nSess = document.getElementById("setting-notify-session-done");
+    if (nSess && s.notify_on_session_done !== undefined) nSess.checked = Boolean(s.notify_on_session_done);
+    const nCache = document.getElementById("setting-notify-cache-cleared");
+    if (nCache && s.notify_on_cache_cleared !== undefined) nCache.checked = Boolean(s.notify_on_cache_cleared);
+    const nErr = document.getElementById("setting-notify-error");
+    if (nErr && s.notify_on_error !== undefined) nErr.checked = Boolean(s.notify_on_error);
     if (s.include_filename_in_caption !== undefined) {
       const fnBox = document.getElementById("setting-include-filename");
       if (fnBox) fnBox.checked = Boolean(s.include_filename_in_caption);
@@ -2600,13 +2811,21 @@ async function saveSettings() {
   const splitMb = parseInt(document.getElementById("setting-split-size-mb").value) || 1900;
   const autoSplitVal = document.getElementById("setting-auto-split").checked;
   const syncInput = document.getElementById("setting-sync-channel-id");
-  const parallelSockets = Math.max(1, Math.min(4, parseInt(document.getElementById("setting-parallel-sockets")?.value) || 3));
+  const parallelSockets = Math.max(1, Math.min(8, parseInt(document.getElementById("setting-parallel-sockets")?.value) || 3));
+  const maxGlobalRpcs = Math.max(4, Math.min(24, parseInt(document.getElementById("setting-max-global-rpcs")?.value) || 12));
+  const maxConcChunks = Math.max(1, Math.min(24, parseInt(document.getElementById("setting-concurrent").value) || 6));
   const simFiles = Math.max(1, Math.min(4, parseInt(document.getElementById("setting-simultaneous-files")?.value) || 1));
   const updates = {
     chunk_size_kb: parseInt(document.getElementById("setting-chunk-size").value),
-    max_concurrent_chunks: parseInt(document.getElementById("setting-concurrent").value),
+    max_concurrent_chunks: maxConcChunks,
     parallel_mtproto_sockets: parallelSockets,
+    max_global_rpcs: maxGlobalRpcs,
     max_simultaneous_files: simFiles,
+    notify_chat_id: (document.getElementById("setting-notify-chat-id")?.value || "").trim(),
+    notify_on_file_done: Boolean(document.getElementById("setting-notify-file-done")?.checked),
+    notify_on_session_done: Boolean(document.getElementById("setting-notify-session-done")?.checked ?? true),
+    notify_on_cache_cleared: Boolean(document.getElementById("setting-notify-cache-cleared")?.checked ?? true),
+    notify_on_error: Boolean(document.getElementById("setting-notify-error")?.checked ?? true),
     include_filename_in_caption: Boolean(document.getElementById("setting-include-filename")?.checked ?? true),
     strict_delivery_order: Boolean(document.getElementById("setting-strict-order")?.checked ?? true),
     max_retries: parseInt(document.getElementById("setting-max-retries").value),
@@ -2677,4 +2896,22 @@ function escapeHtml(text) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#039;");
+}
+
+async function forgetTask(taskId) {
+  const t = (currentTasks || []).find(x => Number(x.id) === Number(taskId));
+  const label = t ? t.file_name : `Task #${taskId}`;
+  if (!confirm(`Forget local completion history for "${label}" so it can be re-uploaded?\n\nThis does NOT delete the file from Telegram or your computer.`)) {
+    return;
+  }
+  try {
+    const res = await fetch(`/api/tasks/${taskId}/forget`, { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Could not forget task");
+    showToast(`Forgot "${label}" locally — ready to re-upload!`, "success");
+    fetchTasks();
+    checkStatus();
+  } catch (err) {
+    showToast(`Forget failed: ${err.message}`, "error");
+  }
 }

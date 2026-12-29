@@ -17,6 +17,12 @@ class DailyReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val db = AppDatabaseHelper.getInstance(context)
         if (db.getSetting("reminder_enabled", "false") != "true") return
+        if (intent?.action == Intent.ACTION_BOOT_COMPLETED) {
+            val h = db.getSetting("reminder_hour", "21").toIntOrNull() ?: 21
+            val m = db.getSetting("reminder_minute", "0").toIntOrNull() ?: 0
+            schedule(context, h, m)
+            return
+        }
         val tasks = db.getAllTasks()
         val done = tasks.count { it.status == "completed" }
         val active = tasks.count { it.status == "uploading" || it.status == "pending" || it.status == "retrying" }
@@ -40,7 +46,9 @@ class DailyReminderReceiver : BroadcastReceiver() {
             .setContentIntent(openIntent)
             .setAutoCancel(true)
             .build()
-        nm.notify(NOTIF_ID, notif)
+        try {
+            nm.notify(NOTIF_ID, notif)
+        } catch (_: SecurityException) {}
     }
 
     companion object {

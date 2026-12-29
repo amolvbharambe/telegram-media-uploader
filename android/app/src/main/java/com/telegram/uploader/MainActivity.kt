@@ -30,6 +30,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.telegram.uploader.data.db.AppDatabaseHelper
 import com.telegram.uploader.data.model.UploadTask
 import com.telegram.uploader.ui.components.formatBytes
@@ -37,8 +39,12 @@ import com.telegram.uploader.ui.screens.QueueScreen
 import com.telegram.uploader.ui.screens.SettingsScreen
 import com.telegram.uploader.ui.screens.UploadScreen
 import com.telegram.uploader.ui.theme.*
+import com.telegram.uploader.utils.FileSplitter
+import com.telegram.uploader.utils.UploadPrepManager
 import com.telegram.uploader.worker.UploadWorker
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 class MainActivity : ComponentActivity() {
@@ -53,9 +59,16 @@ class MainActivity : ComponentActivity() {
         setContent {
             val dbHelper = remember { AppDatabaseHelper.getInstance(this) }
             var themeMode by remember { mutableStateOf(dbHelper.getSetting("theme_mode", "dark")) }
+            var accentPreset by remember { mutableStateOf(dbHelper.getSetting("accent_preset", "telegram")) }
+            var customAccentHex by remember { mutableStateOf(dbHelper.getSetting("accent_hex", "#24A1DE")) }
             var keepActiveInSight by remember { mutableStateOf(dbHelper.getSetting("keep_active_in_sight", "true") == "true") }
             var activeUploadingTask by remember { mutableStateOf<UploadTask?>(null) }
-            TelegramUploaderTheme(themeMode = themeMode) {
+            val prepState by UploadPrepManager.state.collectAsState()
+            TelegramUploaderTheme(
+                themeMode = themeMode,
+                accentPreset = accentPreset,
+                customAccentHex = customAccentHex
+            ) {
                 var selectedTab by remember { mutableStateOf(0) }
                 val sharedUris by sharedUrisState
                 var isQueuePaused by remember { mutableStateOf(dbHelper.getSetting("queue_paused", "false") == "true") }
@@ -88,17 +101,32 @@ class MainActivity : ComponentActivity() {
                     ) {
                         UploadWorker.ensureWorkScheduled(this@MainActivity)
                     }
-                    while (true) {
-                        themeMode = dbHelper.getSetting("theme_mode", "dark")
-                        keepActiveInSight = dbHelper.getSetting("keep_active_in_sight", "true") == "true"
-                        isQueuePaused = dbHelper.getSetting("queue_paused", "false") == "true"
-                        pausedCount = dbHelper.getPausedTasksCount()
-                        val pendingList = dbHelper.getActiveAndPendingTasks()
-                        activeCount = pendingList.size
-                        activeUploadingTask = pendingList.firstOrNull { it.status == "uploading" }
-                        completedCount = dbHelper.getCompletedTasksCount()
-                        completedBytes = dbHelper.getCompletedBytesTotal()
-                        delay(800)
+                    // Safely reclaim orphaned temp split/export files (>10 min old, unreferenced by active/paused tasks)
+                    if (!UploadPrepManager.state.value.isPreparing) {
+                        withContext(Dispatchers.IO) {
+                            val activeUris = dbHelper.getAllTasks()
+                                .filter { it.status in setOf("pending", "uploading", "retrying", "paused") }
+                                .map { it.uriString }
+                                .toSet()
+                            FileSplitter.cleanupOrphanedTempFiles(applicationContext, activeUris)
+                        }
+                    }
+                    // Poll only while Activity is STARTED so background CPU stays idle
+                    lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                        while (true) {
+                            themeMode = dbHelper.getSetting("theme_mode", "dark")
+                            accentPreset = dbHelper.getSetting("accent_preset", "telegram")
+                            customAccentHex = dbHelper.getSetting("accent_hex", "#24A1DE")
+                            keepActiveInSight = dbHelper.getSetting("keep_active_in_sight", "true") == "true"
+                            isQueuePaused = dbHelper.getSetting("queue_paused", "false") == "true"
+                            pausedCount = dbHelper.getPausedTasksCount()
+                            val pendingList = dbHelper.getActiveAndPendingTasks()
+                            activeCount = pendingList.size
+                            activeUploadingTask = pendingList.firstOrNull { it.status == "uploading" }
+                            completedCount = dbHelper.getCompletedTasksCount()
+                            completedBytes = dbHelper.getCompletedBytesTotal()
+                            delay(800)
+                        }
                     }
                 }
 
@@ -240,54 +268,82 @@ class MainActivity : ComponentActivity() {
                                     )
                                 }
                             }
-                            val liveTask = activeUploadingTask
-                            if (keepActiveInSight && liveTask != null) {
+                            if (prepState.isPreparing) {
                                 HorizontalDivider(color = TelegramBlue.copy(alpha = 0.5f), thickness = 1.dp)
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .background(TelegramBlue.copy(alpha = 0.12f))
+                                        .background(TelegramBlue.copy(alpha = 0.14f))
                                         .padding(horizontal = 12.dp, vertical = 6.dp),
                                     verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Text(
-                                            text = "📌 ${liveTask.fileName}",
-                                            color = TextPrimary,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Text(
-                                            text = "${liveTask.progressPercent}%",
-                                            color = TelegramLightBlue,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        TextButton(
-                                            onClick = {
-                                                UploadWorker.requestPauseTask(liveTask.id)
-                                                dbHelper.pauseTask(liveTask.id)
-                                                activeUploadingTask = null
-                                            },
-                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                            modifier = Modifier.height(22.dp)
-                                        ) {
-                                            Text("⏸", fontSize = 11.sp, color = AccentAmber)
-                                        }
-                                    }
+                                    Text(
+                                        text = "✂️ ${prepState.statusText.ifBlank { "Preparing upload..." }}",
+                                        color = TextPrimary,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                     LinearProgressIndicator(
-                                        progress = { liveTask.progressPercent / 100f },
                                         modifier = Modifier.fillMaxWidth().height(4.dp),
                                         color = TelegramBlue,
                                         trackColor = TelegramSecondaryBg
                                     )
+                                }
+                            } else {
+                                val liveTask = activeUploadingTask
+                                if (keepActiveInSight && liveTask != null) {
+                                    HorizontalDivider(color = TelegramBlue.copy(alpha = 0.5f), thickness = 1.dp)
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(TelegramBlue.copy(alpha = 0.12f))
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Text(
+                                                text = "📌 ${liveTask.fileName}",
+                                                color = TextPrimary,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            val speedLabel = UploadWorker.formatSpeedAndEta(liveTask.id)
+                                            Text(
+                                                text = if (speedLabel.isNotEmpty()) "$speedLabel • ${liveTask.progressPercent}%" else "${liveTask.progressPercent}%",
+                                                color = TelegramLightBlue,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                            TextButton(
+                                                onClick = {
+                                                    UploadWorker.requestPauseTask(liveTask.id)
+                                                    dbHelper.pauseTask(liveTask.id)
+                                                    activeUploadingTask = null
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                                modifier = Modifier.height(22.dp)
+                                            ) {
+                                                Text("⏸", fontSize = 11.sp, color = AccentAmber)
+                                            }
+                                        }
+                                        LinearProgressIndicator(
+                                            progress = { liveTask.progressPercent / 100f },
+                                            modifier = Modifier.fillMaxWidth().height(4.dp),
+                                            color = TelegramBlue,
+                                            trackColor = TelegramSecondaryBg
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -352,7 +408,11 @@ class MainActivity : ComponentActivity() {
                         when (selectedTab) {
                             0 -> UploadScreen(
                                 initialUris = sharedUris,
-                                onNavigateToQueue = { selectedTab = 1 }
+                                onInitialUrisConsumed = { sharedUrisState.value = emptyList() },
+                                onNavigateToQueue = {
+                                    sharedUrisState.value = emptyList()
+                                    selectedTab = 1
+                                }
                             )
                             1 -> QueueScreen()
                             2 -> SettingsScreen()

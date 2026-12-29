@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Dict, Any, Optional, Set, Callable
 
 from telethon import helpers
-from . import db, reports
+from . import db, reports, notifications
 from .config import load_config, save_config
 from .rate_limiter import rate_limiter
 from .telegram_client import telegram_manager
@@ -59,6 +59,10 @@ class QueueManager:
         self._queue_paused = bool(load_config().get("queue_paused", False))
         self._cloud_sync_task: Optional[asyncio.Task] = None
         self._cloud_sync_pending = False
+        self._session_completed = 0
+        self._session_failed = 0
+        self._session_bytes = 0
+        self._session_had_activity = False
 
     def _schedule_cloud_sync(self):
         cfg = load_config()
@@ -99,6 +103,7 @@ class QueueManager:
         cfg = load_config()
         self._queue_paused = bool(cfg.get("queue_paused", False))
         rate_limiter.set_limit_mbps(float(cfg.get("speed_limit_mbps", 0.0)))
+        rate_limiter.set_max_global_rpcs(int(cfg.get("max_global_rpcs", 12)))
         if self._is_running and self._worker_task and not self._worker_task.done():
             return
         self._is_running = True
@@ -230,10 +235,19 @@ class QueueManager:
         else:
             logger.error(f"Task #{task_id} exceeded maximum retries ({max_retries}). Marked failed.")
             await db.update_task_status(task_id, status="failed", error_message=str(e))
+            self._session_failed += 1
+            self._session_had_activity = True
             await self.broadcast("task_failed", {
                 "task_id": task_id,
                 "error": f"Exceeded max retries: {str(e)}"
             })
+            await notifications.emit_notification(
+                event_type="error",
+                title=f"❌ Upload Failed: {current_task.get('file_name', f'Task #{task_id}')}",
+                body=f"Exceeded {max_retries} retries: {e}",
+                level="error",
+                broadcast_fn=self.broadcast,
+            )
 
     def set_speed_limit_mbps(self, mbps: float) -> float:
         """Applies a live QoS upload speed cap (MB/s, 0 = unlimited) across active uploads."""
@@ -309,10 +323,10 @@ class QueueManager:
                 await self.broadcast("progress", info)
 
             max_files = max(1, min(4, int(cfg.get("max_simultaneous_files", 1))))
-            req_sockets = max(1, min(4, int(cfg.get("parallel_mtproto_sockets", 3))))
-            per_file_sockets = req_sockets if max_files == 1 else max(1, min(req_sockets, 2))
-            req_chunks = max(1, min(12, int(cfg.get("max_concurrent_chunks", 4))))
-            per_file_chunks = req_chunks if max_files == 1 else max(1, min(req_chunks, 4))
+            req_sockets = max(1, min(8, int(cfg.get("parallel_mtproto_sockets", 3))))
+            per_file_sockets = req_sockets if max_files == 1 else max(1, min(req_sockets, 4))
+            req_chunks = max(1, min(24, int(cfg.get("max_concurrent_chunks", 6))))
+            per_file_chunks = req_chunks if max_files == 1 else max(1, min(req_chunks, 8))
 
             uploader = ResumableUploader(
                 client=client,
@@ -342,6 +356,14 @@ class QueueManager:
                 raise ConnectionError("Upload interrupted by connection reset")
 
             completed_task = await db.get_task(task_id)
+            if completed_task and completed_task.get("parent_sha256"):
+                try:
+                    await db.record_split_set_if_complete(completed_task)
+                except Exception as split_err:
+                    logger.debug(f"Split-set completion record skipped for task #{task_id}: {split_err}")
+            self._session_completed += 1
+            self._session_bytes += int(runnable_task.get("file_size") or 0)
+            self._session_had_activity = True
             await self.broadcast("task_completed", {
                 "task_id": task_id,
                 "message_id": message_id,
@@ -352,12 +374,26 @@ class QueueManager:
             await self._write_session_report_safe(session_id)
 
             # Auto-clear per-task temporary upload/split/thumbnail cache (never deletes external source files)
-            await self._cleanup_finished_task_cache(
+            deleted_cnt, freed_bytes = await self._cleanup_finished_task_cache(
                 file_path=runnable_task.get("file_path", ""),
                 thumb_path=getattr(uploader, "last_thumb_path", None),
                 auto_clear_cache=bool(cfg.get("auto_clear_task_cache", True)),
                 auto_delete_local=bool(cfg.get("auto_delete_local_on_finish", False)),
             )
+            cache_note = (
+                f" • Cache cleared: {notifications.format_bytes_short(freed_bytes)} ({deleted_cnt} file(s))"
+                if freed_bytes > 0 else ""
+            )
+            msg_note = f" • Msg #{message_id}" if message_id else ""
+            await notifications.emit_notification(
+                event_type="file_done",
+                title=f"✅ Uploaded: {runnable_task.get('file_name', f'Task #{task_id}')}",
+                body=f"{notifications.format_bytes_short(int(runnable_task.get('file_size') or 0))}{msg_note}{cache_note}",
+                level="success",
+                broadcast_fn=self.broadcast,
+            )
+            if freed_bytes > 0:
+                await self.broadcast("cache_updated", {"freed_bytes": freed_bytes, "deleted_count": deleted_cnt})
 
         except FloodWaitException as e:
             wait_sec = e.seconds + 2
@@ -466,6 +502,8 @@ class QueueManager:
                         break
 
                 if not runnable_tasks:
+                    if not self._active_tasks and not tasks and self._session_had_activity:
+                        await self._finalize_idle_session(cfg)
                     await self._wait_or_wakeup(1.5 if self._active_tasks else 3.0)
                     continue
 
@@ -533,11 +571,13 @@ class QueueManager:
         auto_clear_cache: bool,
         auto_delete_local: bool,
     ):
-        """Deletes temporary staged uploads, empty split dirs, and task thumbnails on finish."""
+        """Deletes temporary staged uploads, empty split dirs, and task thumbnails on finish. Returns (count, bytes)."""
         if not auto_clear_cache and not auto_delete_local:
-            return
+            return 0, 0
         from .config import UPLOADS_DIR, THUMBS_DIR
 
+        deleted_count = 0
+        freed_bytes = 0
         protected_paths = await db.get_protected_upload_paths()
 
         if file_path:
@@ -546,11 +586,15 @@ class QueueManager:
                 uploads_root = UPLOADS_DIR.resolve()
                 if fp.is_relative_to(uploads_root) and str(fp) not in protected_paths:
                     if fp.exists():
+                        freed_bytes += fp.stat().st_size
                         fp.unlink()
+                        deleted_count += 1
                     # Also remove any lingering .faststart.* temp copy inside UPLOADS_DIR
                     fs_temp = Path(f"{fp}.faststart{fp.suffix.lower()}")
                     if fs_temp.is_relative_to(uploads_root) and fs_temp.exists():
+                        freed_bytes += fs_temp.stat().st_size
                         fs_temp.unlink(missing_ok=True)
+                        deleted_count += 1
                     parent = fp.parent
                     if parent != uploads_root and parent.is_relative_to(uploads_root):
                         try:
@@ -568,9 +612,86 @@ class QueueManager:
                     active_stems = {Path(p).stem for p in protected_paths}
                     src_stem = Path(file_path).stem if file_path else ""
                     if not src_stem or src_stem not in active_stems:
+                        freed_bytes += tp.stat().st_size
                         tp.unlink()
+                        deleted_count += 1
             except Exception as e:
                 logger.warning(f"Failed to auto-clear thumbnail {thumb_path}: {e}")
+
+        return deleted_count, freed_bytes
+
+    async def sweep_reclaimable_caches(self) -> tuple:
+        """Removes all unreferenced files in UPLOADS_DIR & THUMBS_DIR (protects active/queued/paused)."""
+        from .config import UPLOADS_DIR, THUMBS_DIR
+
+        protected_paths = await db.get_protected_upload_paths()
+        deleted_count = 0
+        freed_bytes = 0
+
+        for directory in (UPLOADS_DIR, THUMBS_DIR):
+            if not directory.exists():
+                continue
+            root = directory.resolve()
+            for item in list(directory.rglob("*")):
+                if not item.is_file():
+                    continue
+                try:
+                    resolved = str(item.resolve())
+                    if not resolved.startswith(str(root)):
+                        continue
+                    if directory == UPLOADS_DIR and resolved in protected_paths:
+                        continue
+                    sz = item.stat().st_size
+                    item.unlink()
+                    deleted_count += 1
+                    freed_bytes += sz
+                except OSError:
+                    pass
+            if directory == UPLOADS_DIR:
+                for sub in sorted(directory.rglob("*"), reverse=True):
+                    if sub.is_dir():
+                        try:
+                            sub.rmdir()
+                        except OSError:
+                            pass
+        return deleted_count, freed_bytes
+
+    async def _finalize_idle_session(self, cfg: Dict[str, Any]):
+        """Runs session-end cache sweep and emits session-complete + cache-cleared notifications."""
+        done = self._session_completed
+        failed = self._session_failed
+        total_bytes = self._session_bytes
+        self._session_completed = 0
+        self._session_failed = 0
+        self._session_bytes = 0
+        self._session_had_activity = False
+
+        freed_bytes = 0
+        deleted_count = 0
+        if bool(cfg.get("auto_clear_task_cache", True)):
+            deleted_count, freed_bytes = await self.sweep_reclaimable_caches()
+            if freed_bytes > 0 or deleted_count > 0:
+                await self.broadcast("cache_updated", {"freed_bytes": freed_bytes, "deleted_count": deleted_count})
+                await notifications.emit_notification(
+                    event_type="cache_cleared",
+                    title="🧹 Session Upload Cache Cleared",
+                    body=f"Automatically freed {notifications.format_bytes_short(freed_bytes)} across {deleted_count} temporary file(s).",
+                    level="info",
+                    broadcast_fn=self.broadcast,
+                )
+
+        if done > 0 or failed > 0:
+            cache_line = (
+                f" • Cache freed: {notifications.format_bytes_short(freed_bytes)}"
+                if freed_bytes > 0 else " • Cache clean (0 B leftover)"
+            )
+            await notifications.emit_notification(
+                event_type="session_done",
+                title="🎉 Upload Session Completed",
+                body=f"{done} delivered ({notifications.format_bytes_short(total_bytes)}) • {failed} failed{cache_line}",
+                level="warning" if failed > 0 else "success",
+                broadcast_fn=self.broadcast,
+            )
 
     async def pause_task(self, task_id: int):
         self._signal_inflight(task_id, "pause_event")

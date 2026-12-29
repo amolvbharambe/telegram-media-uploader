@@ -314,7 +314,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
     private var pollTimer: Timer?
     private var pendingConfirmAction: (() -> Void)?
     private var liveDataDirectory: URL?
+    private var liveReclaimableBytes: Int64 = 0
     private var uploadActivity: NSObjectProtocol?
+    private var statusDataFolderItem: NSMenuItem?
+    private var statusClearCacheItem: NSMenuItem?
+    private var appMenuDataFolderItem: NSMenuItem?
+    private var appMenuClearCacheItem: NSMenuItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenu()
@@ -439,8 +444,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         menu.addItem(withTitle: "⏸ Pause All Uploads", action: #selector(pauseAllFromMenu), keyEquivalent: "")
         menu.addItem(withTitle: "▶ Resume All Uploads", action: #selector(resumeAllFromMenu), keyEquivalent: "")
         menu.addItem(NSMenuItem.separator())
-        menu.addItem(withTitle: "🧹 Clear Upload Cache...", action: #selector(clearCacheFromMenu), keyEquivalent: "")
-        menu.addItem(withTitle: "Open Data Folder", action: #selector(openDataFolder), keyEquivalent: "")
+        let dataInfo = NSMenuItem(title: "Data Folder: Checking…", action: nil, keyEquivalent: "")
+        dataInfo.isEnabled = false
+        menu.addItem(dataInfo)
+        statusDataFolderItem = dataInfo
+        let clearItem = NSMenuItem(title: "🧹 Clear Upload Cache…", action: #selector(clearCacheFromMenu), keyEquivalent: "")
+        menu.addItem(clearItem)
+        statusClearCacheItem = clearItem
+        menu.addItem(withTitle: "Open Active Data Folder", action: #selector(openDataFolder), keyEquivalent: "")
         menu.addItem(NSMenuItem.separator())
         menu.addItem(withTitle: "Quit Telegram Uploader", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
@@ -456,8 +467,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         appMenu.addItem(withTitle: "About Telegram Uploader", action: #selector(showAbout), keyEquivalent: "")
         appMenu.addItem(withTitle: "Settings…", action: #selector(openSettingsFromMenu), keyEquivalent: ",")
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(withTitle: "🧹 Clear Upload Cache...", action: #selector(clearCacheFromMenu), keyEquivalent: "")
-        appMenu.addItem(withTitle: "Open Data Folder in Finder", action: #selector(openDataFolder), keyEquivalent: "")
+        let appDataInfo = NSMenuItem(title: "Data Folder: Checking…", action: nil, keyEquivalent: "")
+        appDataInfo.isEnabled = false
+        appMenu.addItem(appDataInfo)
+        appMenuDataFolderItem = appDataInfo
+        let appClearItem = NSMenuItem(title: "🧹 Clear Upload Cache…", action: #selector(clearCacheFromMenu), keyEquivalent: "")
+        appMenu.addItem(appClearItem)
+        appMenuClearCacheItem = appClearItem
+        appMenu.addItem(withTitle: "Open Active Data Folder in Finder", action: #selector(openDataFolder), keyEquivalent: "")
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "Quit Telegram Uploader", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
@@ -489,6 +506,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         mainMenu.addItem(helpMenuItem)
         let helpMenu = NSMenu(title: "Help")
         helpMenu.addItem(withTitle: "End-User Guide…", action: #selector(openUserGuideFromMenu), keyEquivalent: "?")
+        helpMenu.addItem(withTitle: "Notifications & Alerts…", action: #selector(openNotificationsFromMenu), keyEquivalent: "")
         helpMenu.addItem(NSMenuItem.separator())
         helpMenu.addItem(withTitle: "Recent Changes", action: #selector(openRecentChangesFromMenu), keyEquivalent: "")
         helpMenu.addItem(withTitle: "Version History", action: #selector(openVersionHistoryFromMenu), keyEquivalent: "")
@@ -574,10 +592,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let uploadsPath = json["uploads_dir"] as? String else { return }
             let dataFolder = URL(fileURLWithPath: uploadsPath).deletingLastPathComponent()
+            let reclaimBytes = (json["reclaimable_bytes"] as? NSNumber)?.int64Value ?? 0
             DispatchQueue.main.async {
-                self?.liveDataDirectory = dataFolder
+                guard let self = self else { return }
+                self.liveDataDirectory = dataFolder
+                self.liveReclaimableBytes = reclaimBytes
+                self.updateCacheMenuLabels()
             }
         }.resume()
+    }
+
+    private func updateCacheMenuLabels() {
+        let modeTag = backend.attachedToExternal ? "External :\(backend.activePort)" : "Standalone"
+        let folderPath = (liveDataDirectory ?? backend.dataDirectory).path
+        let shortPath = (folderPath as NSString).abbreviatingWithTildeInPath
+        let dataTitle = "Data (\(modeTag)): \(shortPath)"
+        statusDataFolderItem?.title = dataTitle
+        statusDataFolderItem?.toolTip = folderPath
+        appMenuDataFolderItem?.title = dataTitle
+        appMenuDataFolderItem?.toolTip = folderPath
+
+        let fmtBytes = ByteCountFormatter.string(fromByteCount: max(0, liveReclaimableBytes), countStyle: .file)
+        let clearTitle = liveReclaimableBytes > 0
+            ? "🧹 Clear Upload Cache (\(fmtBytes))…"
+            : "🧹 Upload Cache Clean (0 B)"
+        statusClearCacheItem?.title = clearTitle
+        appMenuClearCacheItem?.title = clearTitle
     }
 
     // MARK: - Actions
@@ -618,6 +658,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         webView.evaluateJavaScript("if (typeof openUserGuideModal === 'function') openUserGuideModal();", completionHandler: nil)
     }
 
+    @objc private func openNotificationsFromMenu() {
+        showMainWindow()
+        webView.evaluateJavaScript("if (typeof openNotificationsModal === 'function') openNotificationsModal();", completionHandler: nil)
+    }
+
     @objc private func openRecentChangesFromMenu() {
         showMainWindow()
         webView.evaluateJavaScript("if (typeof openAboutModal === 'function') openAboutModal('recent');", completionHandler: nil)
@@ -635,19 +680,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
 
     @objc private func showAbout() {
         let info = Bundle.main.infoDictionary
-        let version = info?["CFBundleShortVersionString"] as? String ?? "1.7.4"
-        let build = info?["CFBundleVersion"] as? String ?? "11"
+        let version = info?["CFBundleShortVersionString"] as? String ?? "1.10.0"
+        let build = info?["CFBundleVersion"] as? String ?? "17"
+        let modeTag = backend.attachedToExternal ? "External Backend (:\(backend.activePort))" : "Standalone App Data"
+        let activePath = ((liveDataDirectory ?? backend.dataDirectory).path as NSString).abbreviatingWithTildeInPath
+        let fmtCache = ByteCountFormatter.string(fromByteCount: max(0, liveReclaimableBytes), countStyle: .file)
         let alert = NSAlert()
         alert.messageText = "Telegram Media Uploader"
         alert.informativeText =
             "Version \(version) (Build \(build))\n" +
             "Developed by Amol Vasant Bharambe (@amolvbharambe)\n" +
-            "Standalone Native macOS Desktop App (Apple Silicon & Intel)\n\n" +
-            "Recent Changes:\n" +
-            "• Exact audio MIME + ffprobe metadata (.flac/.wav/.ogg/.opus/.aac) & playable audio split\n" +
-            "• RESTORE_INFO.txt SHA-256 + Join Split Parts & Download-from-Telegram modal\n" +
-            "• In-app End-User Guide & macOS Keychain secret storage\n" +
-            "• Strict-order deadlock fix + global FloodWait cooldown"
+            "Native macOS Desktop App (Apple Silicon default; Intel optional)\n" +
+            "Active Data: \(activePath) [\(modeTag)]\n" +
+            "Reclaimable Cache: \(fmtCache)\n\n" +
+            "Recent Changes (v1.10.0 Build 17):\n" +
+            "• Removed hardcoded shared api_id/api_hash fallback (uses your own Keychain creds)\n" +
+            "• Confirmation-guarded ↻ Forget… on completed uploads (parity with Android)\n" +
+            "• Desktop parent_sha256 split-set recording & api_hash alert redaction"
         alert.alertStyle = .informational
         alert.addButton(withTitle: "OK")
         alert.addButton(withTitle: "Open Version & Tips")
@@ -658,7 +707,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
 
     @objc private func clearCacheFromMenu() {
         showMainWindow()
-        webView.evaluateJavaScript("clearUploadCache();", completionHandler: nil)
+        guard liveDataDirectory != nil else {
+            let alert = NSAlert()
+            alert.messageText = "Upload Engine Still Starting"
+            alert.informativeText = "Wait a few seconds for the interface to finish connecting, then click Clear Upload Cache again."
+            alert.alertStyle = .informational
+            alert.addButton(withTitle: "OK")
+            alert.beginSheetModal(for: window)
+            return
+        }
+        webView.evaluateJavaScript("if (typeof clearUploadCache === 'function') { clearUploadCache(); } else { alert('Cache cleanup is still loading — please open Settings → Storage & Upload Cache.'); }", completionHandler: nil)
     }
 
     // MARK: - WKUIDelegate (Native File/Folder Panels & Alert/Confirm Modals)

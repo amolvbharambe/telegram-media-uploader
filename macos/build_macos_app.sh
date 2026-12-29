@@ -9,7 +9,7 @@ ICONSET_DIR="$SCRIPT_DIR/AppIcon.iconset"
 ICNS_PATH="$DIST_DIR/AppIcon.icns"
 
 HOST_ARCH="$(uname -m)"
-REQUESTED_ARCH="all"
+REQUESTED_ARCH="arm64"
 FORMATS="zip,dmg,pkg"
 
 while [ $# -gt 0 ]; do

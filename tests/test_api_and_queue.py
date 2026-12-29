@@ -268,24 +268,28 @@ class TestApiAndQueue(unittest.IsolatedAsyncioTestCase):
             save_config({"queue_paused": False})
 
     async def test_parallel_mtproto_sockets_setting_clamped(self):
-        res_hi = self.client.post("/api/settings", json={"parallel_mtproto_sockets": 9})
+        res_hi = self.client.post("/api/settings", json={"parallel_mtproto_sockets": 9, "max_global_rpcs": 40})
         self.assertEqual(res_hi.status_code, 200)
-        self.assertEqual(res_hi.json()["settings"]["parallel_mtproto_sockets"], 4)
+        self.assertEqual(res_hi.json()["settings"]["parallel_mtproto_sockets"], 8)
+        self.assertEqual(res_hi.json()["settings"]["max_global_rpcs"], 24)
 
-        res_lo = self.client.post("/api/settings", json={"parallel_mtproto_sockets": 0})
+        res_lo = self.client.post("/api/settings", json={"parallel_mtproto_sockets": 0, "max_global_rpcs": 1})
         self.assertEqual(res_lo.status_code, 200)
         self.assertEqual(res_lo.json()["settings"]["parallel_mtproto_sockets"], 1)
+        self.assertEqual(res_lo.json()["settings"]["max_global_rpcs"], 4)
 
-        res_ok = self.client.post("/api/settings", json={"parallel_mtproto_sockets": 3})
+        res_ok = self.client.post("/api/settings", json={"parallel_mtproto_sockets": 3, "max_global_rpcs": 12})
         self.assertEqual(res_ok.status_code, 200)
         self.assertEqual(res_ok.json()["settings"]["parallel_mtproto_sockets"], 3)
+        self.assertEqual(res_ok.json()["settings"]["max_global_rpcs"], 12)
 
         status_res = self.client.get("/api/status")
         self.assertEqual(status_res.status_code, 200)
         body = status_res.json()
         self.assertEqual(body["config"]["parallel_mtproto_sockets"], 3)
-        self.assertEqual(body["app_version"], "1.7.4")
-        self.assertEqual(body["app_build"], 11)
+        self.assertEqual(body["config"]["max_global_rpcs"], 12)
+        self.assertEqual(body["app_version"], "1.10.0")
+        self.assertEqual(body["app_build"], 17)
 
     async def test_upload_local_and_scan_sort_order(self):
         sort_dir = DATA_DIR / "sort_order_test"

@@ -18,8 +18,9 @@ CONFIG_FILE = DATA_DIR / "config.json"
 for directory in [DATA_DIR, DB_DIR, UPLOADS_DIR, THUMBS_DIR, SESSIONS_DIR]:
     directory.mkdir(parents=True, exist_ok=True)
 
-DEFAULT_API_ID = 2040
-DEFAULT_API_HASH = "b18441a1ff607e10a989891a5462e627"
+# Provide your own api_id & api_hash from https://my.telegram.org in Settings (or TELEGRAM_API_ID / TELEGRAM_API_HASH env vars).
+DEFAULT_API_ID: Optional[int] = None
+DEFAULT_API_HASH: str = ""
 
 KEYCHAIN_SERVICE = "com.telegram.uploader.mac"
 KEYCHAIN_MARKER = "__keychain__"
@@ -105,9 +106,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "phone": None,
     "auth_mode": "bot",  # "bot" or "user"
     "chunk_size_kb": 512,  # 128, 256, 512
-    "max_concurrent_chunks": 4,
-    "parallel_mtproto_sockets": 3,  # 1-4 parallel MTProto TCP senders per file
+    "max_concurrent_chunks": 6,
+    "parallel_mtproto_sockets": 3,  # 1-8 parallel MTProto TCP senders per file
     "max_simultaneous_files": 1,  # 1-4 concurrent files uploading at once
+    "max_global_rpcs": 12,  # 4-24 global in-flight Save*FilePart RPCs across all files
     "speed_limit_mbps": 0.0,  # 0 = unlimited, >0 = live QoS cap in MB/s
     "strict_delivery_order": True,  # Keep Telegram chat order even after retries
     "include_filename_in_caption": True,  # Always show filename in Telegram caption
@@ -123,6 +125,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "auto_split_large_files": True,
     "split_size_mb": 1900,
     "sync_channel_id": "",
+    "notify_chat_id": "",
+    "notify_on_file_done": False,
+    "notify_on_session_done": True,
+    "notify_on_cache_cleared": True,
+    "notify_on_error": True,
     "host": "0.0.0.0",
     "port": 8080
 }
@@ -150,10 +157,8 @@ def load_config() -> Dict[str, Any]:
                 if secret is not None:
                     cfg[key] = secret
                 else:
-                    cfg[key] = DEFAULT_API_HASH if key == "api_hash" else None
+                    cfg[key] = "" if key == "api_hash" else None
             elif isinstance(val, str) and val.strip():
-                if key == "api_hash" and val == DEFAULT_API_HASH:
-                    continue
                 if _keychain_set(key, val):
                     raw_disk[key] = KEYCHAIN_MARKER
                     migrated_disk = True
@@ -189,8 +194,6 @@ def save_config(new_config: Dict[str, Any]) -> Dict[str, Any]:
             if not val:
                 if key in new_config:
                     _keychain_delete(key)
-                continue
-            if key == "api_hash" and val == DEFAULT_API_HASH:
                 continue
             if isinstance(val, str) and val != KEYCHAIN_MARKER and _keychain_set(key, val):
                 disk_cfg[key] = KEYCHAIN_MARKER

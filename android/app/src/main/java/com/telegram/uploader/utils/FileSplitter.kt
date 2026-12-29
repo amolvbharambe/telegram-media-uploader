@@ -11,11 +11,13 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
+import kotlin.coroutines.coroutineContext
 import kotlin.math.max
 
 data class SplitPartResult(
@@ -36,6 +38,37 @@ object FileSplitter {
     const val BOT_API_SAFE_BYTES = 48L * 1024L * 1024L          // 48 MB (safe under public Bot API 50 MB limit)
     const val FREE_TELEGRAM_1900_MB_BYTES = 1900L * 1024L * 1024L // ~1.90 GiB (under Free Telegram 2 GB MTProto limit)
 
+    suspend fun computeFileSha256(
+        context: Context,
+        uri: Uri,
+        totalSize: Long = 0L,
+        onProgress: ((String) -> Unit)? = null
+    ): String = withContext(Dispatchers.IO) {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(1024 * 1024)
+        var readBytes = 0L
+        var lastReportedStep = -1L
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            var n: Int
+            while (input.read(buf).also { n = it } != -1) {
+                coroutineContext.ensureActive()
+                md.update(buf, 0, n)
+                readBytes += n
+                val step = readBytes / (16L * 1024L * 1024L)
+                if (onProgress != null && step > lastReportedStep) {
+                    lastReportedStep = step
+                    if (totalSize > 0L) {
+                        val pct = ((readBytes.toDouble() / totalSize) * 100).toInt().coerceIn(0, 100)
+                        onProgress("Hashing source ($pct%)...")
+                    } else {
+                        onProgress("Hashing source (${readBytes / (1024L * 1024L)} MB)...")
+                    }
+                }
+            }
+        } ?: throw IllegalStateException("Cannot open file stream for SHA-256 hashing.")
+        md.digest().joinToString("") { "%02x".format(it) }
+    }
+
     suspend fun splitForPhoneUpload(
         context: Context,
         uri: Uri,
@@ -44,14 +77,20 @@ object FileSplitter {
         mimeType: String,
         mediaType: String,
         forceDocument: Boolean,
-        maxPartBytes: Long = BOT_API_SAFE_BYTES
+        maxPartBytes: Long = BOT_API_SAFE_BYTES,
+        onProgress: ((String) -> Unit)? = null
     ): List<SplitPartResult> = withContext(Dispatchers.IO) {
-        if (totalSize <= maxPartBytes || maxPartBytes <= 0L) {
+        val resolvedSize = if (totalSize > 0L) totalSize else try {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length.coerceAtLeast(0L) } ?: 0L
+        } catch (_: Exception) {
+            0L
+        }
+        if (resolvedSize <= maxPartBytes || maxPartBytes <= 0L) {
             return@withContext listOf(
                 SplitPartResult(
                     uriString = uri.toString(),
                     fileName = originalName,
-                    fileSize = totalSize,
+                    fileSize = if (resolvedSize > 0L) resolvedSize else totalSize,
                     mimeType = mimeType,
                     mediaType = mediaType,
                     forceDocument = forceDocument,
@@ -64,29 +103,45 @@ object FileSplitter {
         }
 
         val splitsRoot = File(context.cacheDir, "splits").apply { mkdirs() }
+        val neededHeadroom = resolvedSize + 150L * 1024L * 1024L
+        if (splitsRoot.usableSpace in 1L until neededHeadroom) {
+            throw IllegalStateException("Low phone storage to split file (need ~${neededHeadroom / (1024L * 1024L)} MB free in app cache).")
+        }
         val batchDir = File(splitsRoot, "batch_${System.currentTimeMillis()}").apply { mkdirs() }
+        val activeCtx = coroutineContext
 
-        if (!forceDocument && mediaType == "video") {
-            val videoParts = trySplitMp4Playable(
+        try {
+            if (!forceDocument && mediaType == "video") {
+                onProgress?.invoke("Splitting MP4 video...")
+                val videoParts = trySplitMp4Playable(
+                    context = context,
+                    uri = uri,
+                    originalName = originalName,
+                    maxPartBytes = maxPartBytes,
+                    outputDir = batchDir
+                )
+                if (!videoParts.isNullOrEmpty()) {
+                    return@withContext videoParts
+                }
+            }
+
+            splitBinaryToDir(
                 context = context,
                 uri = uri,
                 originalName = originalName,
+                totalSize = resolvedSize,
                 maxPartBytes = maxPartBytes,
-                outputDir = batchDir
+                outputDir = batchDir,
+                onPartWritten = { partNum, estTotal ->
+                    onProgress?.invoke("Splitting part $partNum/$estTotal...")
+                },
+                checkActive = { activeCtx.ensureActive() }
             )
-            if (!videoParts.isNullOrEmpty()) {
-                return@withContext videoParts
-            }
+        } catch (t: Throwable) {
+            // Delete partial chunk files immediately on error or cancellation so cache never leaks
+            try { batchDir.deleteRecursively() } catch (_: Exception) {}
+            throw t
         }
-
-        splitBinaryToDir(
-            context = context,
-            uri = uri,
-            originalName = originalName,
-            totalSize = totalSize,
-            maxPartBytes = maxPartBytes,
-            outputDir = batchDir
-        )
     }
 
     suspend fun exportSplitPartsToDownloads(
@@ -160,7 +215,9 @@ object FileSplitter {
         originalName: String,
         totalSize: Long,
         maxPartBytes: Long,
-        outputDir: File
+        outputDir: File,
+        onPartWritten: ((partNum: Int, estTotal: Int) -> Unit)? = null,
+        checkActive: (() -> Unit)? = null
     ): List<SplitPartResult> {
         val estParts = max(1, ((totalSize + maxPartBytes - 1L) / maxPartBytes).toInt())
         val buffer = ByteArray(2 * 1024 * 1024)
@@ -172,6 +229,8 @@ object FileSplitter {
             var offsetInBuf = 0
 
             while (pendingRead > 0) {
+                checkActive?.invoke()
+                onPartWritten?.invoke(partIndex, estParts)
                 val partName = "$originalName.part${"%03d".format(partIndex)}"
                 val outFile = File(outputDir, partName)
                 var remaining = maxPartBytes
@@ -179,6 +238,7 @@ object FileSplitter {
 
                 FileOutputStream(outFile).use { out ->
                     while (remaining > 0 && pendingRead > 0) {
+                        checkActive?.invoke()
                         val avail = pendingRead - offsetInBuf
                         val toWrite = minOf(avail.toLong(), remaining).toInt()
                         out.write(buffer, offsetInBuf, toWrite)
@@ -425,11 +485,12 @@ object FileSplitter {
         } catch (_: Exception) {}
     }
 
-    fun writeRestoreInfoForBinaryParts(
+    suspend fun writeRestoreInfoForBinaryParts(
         context: Context,
         originalName: String,
-        binaryParts: List<SplitPartResult>
-    ): SplitPartResult {
+        binaryParts: List<SplitPartResult>,
+        onProgress: ((String) -> Unit)? = null
+    ): SplitPartResult = withContext(Dispatchers.IO) {
         val batchDir = File(context.cacheDir, "splits/info_${System.currentTimeMillis()}").apply { mkdirs() }
         val infoName = "$originalName.RESTORE_INFO.txt"
         val infoFile = File(batchDir, infoName)
@@ -439,51 +500,96 @@ object FileSplitter {
         val winExpr = mutableListOf<String>()
         var totalBytes = 0L
         val buf = ByteArray(1024 * 1024)
-        for (part in ordered) {
-            val partMd = java.security.MessageDigest.getInstance("SHA-256")
-            var pSize = 0L
-            context.contentResolver.openInputStream(Uri.parse(part.uriString))?.use { input ->
-                var n: Int
-                while (input.read(buf).also { n = it } != -1) {
-                    partMd.update(buf, 0, n)
-                    joinedMd.update(buf, 0, n)
-                    pSize += n
+        try {
+            for ((idx, part) in ordered.withIndex()) {
+                coroutineContext.ensureActive()
+                onProgress?.invoke("Hashing part ${idx + 1}/${ordered.size} (SHA-256)...")
+                val partMd = java.security.MessageDigest.getInstance("SHA-256")
+                var pSize = 0L
+                context.contentResolver.openInputStream(Uri.parse(part.uriString))?.use { input ->
+                    var n: Int
+                    while (input.read(buf).also { n = it } != -1) {
+                        coroutineContext.ensureActive()
+                        partMd.update(buf, 0, n)
+                        joinedMd.update(buf, 0, n)
+                        pSize += n
+                    }
+                }
+                totalBytes += pSize
+                val pHex = partMd.digest().joinToString("") { "%02x".format(it) }
+                partLines.add("PART ${"%03d".format(part.partIndex)} | ${part.fileName} | $pSize | $pHex")
+                winExpr.add("\"${part.fileName}\"")
+            }
+            val joinedHex = joinedMd.digest().joinToString("") { "%02x".format(it) }
+            val text = buildString {
+                appendLine("Telegram Media Uploader — Split Archive Restore Info")
+                appendLine("ORIGINAL_NAME: $originalName")
+                appendLine("TOTAL_PARTS: ${ordered.size}")
+                appendLine("TOTAL_BYTES: $totalBytes")
+                appendLine("JOINED_SHA256: $joinedHex")
+                appendLine()
+                appendLine("--- PARTS (ORDER | FILENAME | BYTES | SHA256) ---")
+                partLines.forEach { appendLine(it) }
+                appendLine()
+                appendLine("--- HOW TO JOIN MANUALLY (LOSSLESS) ---")
+                appendLine("macOS / Linux Terminal: cat \"$originalName.part\"* > \"$originalName\"")
+                appendLine("Windows CMD:            copy /b ${winExpr.joinToString("+")} \"$originalName\"")
+                appendLine("Or pick all parts + this file in Telegram Uploader -> Join Split Parts.")
+            }
+            infoFile.writeText(text)
+            SplitPartResult(
+                uriString = Uri.fromFile(infoFile).toString(),
+                fileName = infoName,
+                fileSize = infoFile.length(),
+                mimeType = "text/plain",
+                mediaType = "document",
+                forceDocument = true,
+                partIndex = ordered.size + 1,
+                totalParts = ordered.size + 1,
+                isBinaryPart = false,
+                sourceName = originalName
+            )
+        } catch (t: Throwable) {
+            try { batchDir.deleteRecursively() } catch (_: Exception) {}
+            throw t
+        }
+    }
+
+    /**
+     * Removes orphaned temp files under cacheDir/splits/ and cacheDir/export_tmp_*
+     * that are older than maxAgeMs and not referenced by any active/paused task.
+     */
+    suspend fun cleanupOrphanedTempFiles(
+        context: Context,
+        activeUriStrings: Set<String>,
+        maxAgeMs: Long = 10L * 60L * 1000L
+    ): Long = withContext(Dispatchers.IO) {
+        var freed = 0L
+        val now = System.currentTimeMillis()
+        try {
+            val splitsDir = File(context.cacheDir, "splits")
+            if (splitsDir.exists()) {
+                splitsDir.walkBottomUp().forEach { entry ->
+                    if (entry == splitsDir) return@forEach
+                    if (entry.isFile && (now - entry.lastModified()) > maxAgeMs) {
+                        val fileUri = Uri.fromFile(entry).toString()
+                        if (fileUri !in activeUriStrings) {
+                            freed += entry.length()
+                            entry.delete()
+                        }
+                    } else if (entry.isDirectory && (entry.listFiles()?.isEmpty() == true) && (now - entry.lastModified()) > maxAgeMs) {
+                        entry.delete()
+                    }
                 }
             }
-            totalBytes += pSize
-            val pHex = partMd.digest().joinToString("") { "%02x".format(it) }
-            partLines.add("PART ${"%03d".format(part.partIndex)} | ${part.fileName} | $pSize | $pHex")
-            winExpr.add("\"${part.fileName}\"")
-        }
-        val joinedHex = joinedMd.digest().joinToString("") { "%02x".format(it) }
-        val text = buildString {
-            appendLine("Telegram Media Uploader — Split Archive Restore Info")
-            appendLine("ORIGINAL_NAME: $originalName")
-            appendLine("TOTAL_PARTS: ${ordered.size}")
-            appendLine("TOTAL_BYTES: $totalBytes")
-            appendLine("JOINED_SHA256: $joinedHex")
-            appendLine()
-            appendLine("--- PARTS (ORDER | FILENAME | BYTES | SHA256) ---")
-            partLines.forEach { appendLine(it) }
-            appendLine()
-            appendLine("--- HOW TO JOIN MANUALLY (LOSSLESS) ---")
-            appendLine("macOS / Linux Terminal: cat \"$originalName.part\"* > \"$originalName\"")
-            appendLine("Windows CMD:            copy /b ${winExpr.joinToString("+")} \"$originalName\"")
-            appendLine("Or pick all parts + this file in Telegram Uploader -> Join Split Parts.")
-        }
-        infoFile.writeText(text)
-        return SplitPartResult(
-            uriString = Uri.fromFile(infoFile).toString(),
-            fileName = infoName,
-            fileSize = infoFile.length(),
-            mimeType = "text/plain",
-            mediaType = "document",
-            forceDocument = true,
-            partIndex = ordered.size + 1,
-            totalParts = ordered.size + 1,
-            isBinaryPart = false,
-            sourceName = originalName
-        )
+            context.cacheDir.listFiles()?.forEach { child ->
+                if (child.isDirectory && child.name.startsWith("export_tmp_") && (now - child.lastModified()) > maxAgeMs) {
+                    freed += child.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                    child.deleteRecursively()
+                }
+            }
+        } catch (_: Exception) {}
+        freed
     }
 
     fun cleanupTaskTempCache(context: Context, uriString: String) {

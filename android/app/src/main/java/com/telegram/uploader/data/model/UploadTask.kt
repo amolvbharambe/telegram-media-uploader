@@ -21,7 +21,13 @@ data class UploadTask(
     val completedAt: Long? = null,
     val sessionId: String = "",
     val sequenceOrder: Int = 0,
-    val skipOrderHold: Boolean = false
+    val skipOrderHold: Boolean = false,
+    val parentSha256: String = "",
+    val splitTotalParts: Int = 0,
+    val sourceName: String = "",
+    val sourceSize: Long = 0L,
+    val relayedMacTaskId: Long = 0L,
+    val relayedMacUrl: String = ""
 ) {
     val progressPercent: Int
         get() = if (fileSize > 0) ((bytesUploaded.toDouble() / fileSize) * 100).toInt().coerceIn(0, 100) else 0

@@ -16,6 +16,27 @@ data class KnownFileSignature(
     val telegramMessageId: Long? = null
 )
 
+data class CompletedSplitSetRecord(
+    val targetChat: String,
+    val parentSha256: String,
+    val sourceName: String,
+    val sourceSize: Long,
+    val totalParts: Int,
+    val firstMessageId: Long? = null,
+    val completedAt: Long = 0L
+)
+
+data class NotificationRecord(
+    val id: Long,
+    val eventType: String,
+    val title: String,
+    val body: String,
+    val level: String = "info",
+    val telegramSent: Boolean = false,
+    val isRead: Boolean = false,
+    val createdAt: Long = 0L
+)
+
 data class CloudDialogRecord(
     val id: String,
     val title: String,
@@ -49,7 +70,8 @@ data class CloudSyncSnapshot(
     val dialogs: List<CloudDialogRecord>,
     val hiddenDialogs: List<CloudHiddenRecord>,
     val migrations: List<CloudMigrationRecord>,
-    val completedFiles: List<CloudCompletedFileRecord>
+    val completedFiles: List<CloudCompletedFileRecord>,
+    val splitSets: List<CompletedSplitSetRecord> = emptyList()
 )
 
 class AppDatabaseHelper private constructor(context: Context) :
@@ -57,13 +79,15 @@ class AppDatabaseHelper private constructor(context: Context) :
 
     companion object {
         private const val DATABASE_NAME = "telegram_uploader.db"
-        private const val DATABASE_VERSION = 7
+        private const val DATABASE_VERSION = 11
 
         const val TABLE_TASKS = "upload_tasks"
         const val TABLE_SETTINGS = "settings"
         const val TABLE_KNOWN_DIALOGS = "known_dialogs"
         const val TABLE_SYNCED_FILES = "synced_files"
-        private val SENSITIVE_SETTING_KEYS = setOf("bot_token")
+        const val TABLE_COMPLETED_SPLIT_SETS = "completed_split_sets"
+        const val TABLE_NOTIFICATIONS = "notifications"
+        private val SENSITIVE_SETTING_KEYS = setOf("bot_token", "mtproto_api_hash", "tdlib_db_key")
 
         @Volatile
         private var instance: AppDatabaseHelper? = null
@@ -99,7 +123,13 @@ class AppDatabaseHelper private constructor(context: Context) :
                 completed_at INTEGER,
                 session_id TEXT DEFAULT '',
                 sequence_order INTEGER NOT NULL DEFAULT 0,
-                skip_order_hold INTEGER NOT NULL DEFAULT 0
+                skip_order_hold INTEGER NOT NULL DEFAULT 0,
+                parent_sha256 TEXT DEFAULT '',
+                split_total_parts INTEGER NOT NULL DEFAULT 0,
+                source_name TEXT DEFAULT '',
+                source_size INTEGER NOT NULL DEFAULT 0,
+                relayed_mac_task_id INTEGER NOT NULL DEFAULT 0,
+                relayed_mac_url TEXT DEFAULT ''
             )
             """.trimIndent()
         )
@@ -136,6 +166,36 @@ class AppDatabaseHelper private constructor(context: Context) :
                 telegram_message_id INTEGER,
                 synced_at INTEGER NOT NULL,
                 PRIMARY KEY (target_chat, file_name, file_size)
+            )
+            """.trimIndent()
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_COMPLETED_SPLIT_SETS (
+                target_chat TEXT NOT NULL,
+                parent_sha256 TEXT NOT NULL,
+                source_name TEXT NOT NULL,
+                source_size INTEGER NOT NULL,
+                total_parts INTEGER NOT NULL,
+                first_message_id INTEGER,
+                completed_at INTEGER NOT NULL,
+                PRIMARY KEY (target_chat, parent_sha256)
+            )
+            """.trimIndent()
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_NOTIFICATIONS (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                level TEXT NOT NULL DEFAULT 'info',
+                telegram_sent INTEGER NOT NULL DEFAULT 0,
+                is_read INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
             )
             """.trimIndent()
         )
@@ -212,6 +272,66 @@ class AppDatabaseHelper private constructor(context: Context) :
             try { db.execSQL("ALTER TABLE $TABLE_TASKS ADD COLUMN sequence_order INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
             try { db.execSQL("ALTER TABLE $TABLE_TASKS ADD COLUMN skip_order_hold INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
         }
+        if (oldVersion < 8) {
+            try { db.execSQL("ALTER TABLE $TABLE_TASKS ADD COLUMN parent_sha256 TEXT DEFAULT ''") } catch (_: Exception) {}
+            try { db.execSQL("ALTER TABLE $TABLE_TASKS ADD COLUMN split_total_parts INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
+            try { db.execSQL("ALTER TABLE $TABLE_TASKS ADD COLUMN source_name TEXT DEFAULT ''") } catch (_: Exception) {}
+            try { db.execSQL("ALTER TABLE $TABLE_TASKS ADD COLUMN source_size INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS $TABLE_COMPLETED_SPLIT_SETS (
+                    target_chat TEXT NOT NULL,
+                    parent_sha256 TEXT NOT NULL,
+                    source_name TEXT NOT NULL,
+                    source_size INTEGER NOT NULL,
+                    total_parts INTEGER NOT NULL,
+                    first_message_id INTEGER,
+                    completed_at INTEGER NOT NULL,
+                    PRIMARY KEY (target_chat, parent_sha256)
+                )
+                """.trimIndent()
+            )
+        }
+        if (oldVersion < 9) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS $TABLE_NOTIFICATIONS (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_type TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    level TEXT NOT NULL DEFAULT 'info',
+                    telegram_sent INTEGER NOT NULL DEFAULT 0,
+                    is_read INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
+        }
+        if (oldVersion < 10) {
+            try { db.execSQL("ALTER TABLE $TABLE_TASKS ADD COLUMN relayed_mac_task_id INTEGER NOT NULL DEFAULT 0") } catch (_: Exception) {}
+            try { db.execSQL("ALTER TABLE $TABLE_TASKS ADD COLUMN relayed_mac_url TEXT DEFAULT ''") } catch (_: Exception) {}
+        }
+        if (oldVersion < 11) {
+            // Normalize older TDLib (serverMsgId << 20) IDs to match Telegram's visible #msg IDs.
+            try {
+                db.execSQL("UPDATE $TABLE_TASKS SET telegram_message_id = (telegram_message_id >> 20) WHERE telegram_message_id >= 1048576 AND (telegram_message_id & 1048575) = 0")
+            } catch (_: Exception) {}
+            try {
+                db.execSQL("UPDATE $TABLE_SYNCED_FILES SET telegram_message_id = (telegram_message_id >> 20) WHERE telegram_message_id >= 1048576 AND (telegram_message_id & 1048575) = 0")
+            } catch (_: Exception) {}
+            try {
+                db.execSQL("UPDATE $TABLE_COMPLETED_SPLIT_SETS SET first_message_id = (first_message_id >> 20) WHERE first_message_id >= 1048576 AND (first_message_id & 1048575) = 0")
+            } catch (_: Exception) {}
+            // Backfill earlier completed rows that stayed at 0% before completion byte sync.
+            try {
+                db.execSQL("UPDATE $TABLE_TASKS SET bytes_uploaded = file_size WHERE status = 'completed' AND bytes_uploaded < file_size")
+            } catch (_: Exception) {}
+            // Remove retired Telegram Premium 4 GB toggle key.
+            try {
+                db.execSQL("DELETE FROM $TABLE_SETTINGS WHERE key = 'mtproto_premium_4gb'")
+            } catch (_: Exception) {}
+        }
     }
 
     // Task Operations
@@ -236,6 +356,12 @@ class AppDatabaseHelper private constructor(context: Context) :
             put("session_id", task.sessionId)
             put("sequence_order", task.sequenceOrder)
             put("skip_order_hold", if (task.skipOrderHold) 1 else 0)
+            put("parent_sha256", task.parentSha256)
+            put("split_total_parts", task.splitTotalParts)
+            put("source_name", task.sourceName)
+            put("source_size", task.sourceSize)
+            put("relayed_mac_task_id", task.relayedMacTaskId)
+            put("relayed_mac_url", task.relayedMacUrl)
         }
         return db.insert(TABLE_TASKS, null, values)
     }
@@ -379,6 +505,9 @@ class AppDatabaseHelper private constructor(context: Context) :
             if (status == "completed") put("completed_at", System.currentTimeMillis())
         }
         db.update(TABLE_TASKS, values, "id = ?", arrayOf(id.toString()))
+        if (status == "completed") {
+            db.execSQL("UPDATE $TABLE_TASKS SET bytes_uploaded = file_size WHERE id = ? AND status = 'completed'", arrayOf(id))
+        }
     }
 
     fun pauseTask(id: Long) {
@@ -842,6 +971,340 @@ class AppDatabaseHelper private constructor(context: Context) :
         return list
     }
 
+    fun updateRelayedTask(id: Long, macTaskId: Long, macUrl: String) {
+        val cv = ContentValues().apply {
+            put("status", "relayed")
+            put("relayed_mac_task_id", macTaskId)
+            put("relayed_mac_url", macUrl)
+            put("error_message", "Relayed to Mac queue (Task #$macTaskId) — syncing final status...")
+        }
+        writableDatabase.update(TABLE_TASKS, cv, "id = ?", arrayOf(id.toString()))
+    }
+
+    fun getRelayedTasks(): List<UploadTask> {
+        val list = mutableListOf<UploadTask>()
+        readableDatabase.query(
+            TABLE_TASKS, null, "status = 'relayed' AND relayed_mac_task_id > 0", null, null, null, "id ASC"
+        ).use { c ->
+            while (c.moveToNext()) list.add(cursorToTask(c))
+        }
+        return list
+    }
+
+    fun upsertCompletedSplitSets(items: List<CompletedSplitSetRecord>) {
+        if (items.isEmpty()) return
+        val db = writableDatabase
+        val now = System.currentTimeMillis()
+        db.beginTransaction()
+        try {
+            items.forEach { s ->
+                val cleanChat = s.targetChat.trim()
+                val cleanHash = s.parentSha256.trim().lowercase()
+                val cleanName = s.sourceName.trim()
+                if (cleanChat.isEmpty() || cleanHash.isEmpty() || cleanName.isEmpty()) return@forEach
+                var prevMsg: Long? = null
+                var prevSize = 0L
+                var prevParts = 0
+                var prevComp = 0L
+                db.rawQuery(
+                    "SELECT source_size, total_parts, first_message_id, completed_at FROM $TABLE_COMPLETED_SPLIT_SETS WHERE target_chat = ? AND parent_sha256 = ?",
+                    arrayOf(cleanChat, cleanHash)
+                ).use { c ->
+                    if (c.moveToFirst()) {
+                        prevSize = c.getLong(0)
+                        prevParts = c.getInt(1)
+                        if (!c.isNull(2)) prevMsg = c.getLong(2)
+                        prevComp = c.getLong(3)
+                    }
+                }
+                val cv = ContentValues().apply {
+                    put("target_chat", cleanChat)
+                    put("parent_sha256", cleanHash)
+                    put("source_name", cleanName)
+                    put("source_size", maxOf(prevSize, s.sourceSize))
+                    put("total_parts", maxOf(prevParts, s.totalParts))
+                    val finalMsg = prevMsg ?: s.firstMessageId
+                    if (finalMsg != null) put("first_message_id", finalMsg) else putNull("first_message_id")
+                    put("completed_at", maxOf(prevComp, if (s.completedAt > 0L) s.completedAt else now))
+                }
+                db.insertWithOnConflict(TABLE_COMPLETED_SPLIT_SETS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun getAllCompletedSplitSetsForSync(): List<CompletedSplitSetRecord> {
+        val list = mutableListOf<CompletedSplitSetRecord>()
+        readableDatabase.rawQuery(
+            """
+            SELECT target_chat, parent_sha256, source_name, source_size, total_parts, first_message_id, completed_at
+            FROM $TABLE_COMPLETED_SPLIT_SETS
+            ORDER BY completed_at DESC
+            """.trimIndent(),
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    CompletedSplitSetRecord(
+                        targetChat = c.getString(0),
+                        parentSha256 = c.getString(1).lowercase(),
+                        sourceName = c.getString(2),
+                        sourceSize = c.getLong(3),
+                        totalParts = c.getInt(4),
+                        firstMessageId = if (c.isNull(5)) null else c.getLong(5),
+                        completedAt = c.getLong(6)
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    fun getCompletedSplitSetsByChat(targetChat: String): List<CompletedSplitSetRecord> {
+        val cleanChat = targetChat.trim()
+        if (cleanChat.isEmpty()) return emptyList()
+        val db = readableDatabase
+        val aliases = getChatAliases(db, cleanChat)
+        val placeholders = aliases.joinToString(",") { "?" }
+        val args = aliases.toTypedArray()
+        val list = mutableListOf<CompletedSplitSetRecord>()
+        db.rawQuery(
+            """
+            SELECT target_chat, parent_sha256, source_name, source_size, total_parts, first_message_id, completed_at
+            FROM $TABLE_COMPLETED_SPLIT_SETS
+            WHERE target_chat IN ($placeholders)
+            ORDER BY completed_at DESC
+            """.trimIndent(),
+            args
+        ).use { c ->
+            while (c.moveToNext()) {
+                val msgId = if (c.isNull(5)) null else c.getLong(5)
+                list.add(
+                    CompletedSplitSetRecord(
+                        targetChat = c.getString(0),
+                        parentSha256 = c.getString(1),
+                        sourceName = c.getString(2),
+                        sourceSize = c.getLong(3),
+                        totalParts = c.getInt(4),
+                        firstMessageId = msgId,
+                        completedAt = c.getLong(6)
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    fun findCompletedSplitSet(targetChat: String, parentSha256: String): CompletedSplitSetRecord? {
+        val cleanChat = targetChat.trim()
+        val cleanHash = parentSha256.trim().lowercase()
+        if (cleanChat.isEmpty() || cleanHash.isEmpty()) return null
+        val db = readableDatabase
+        val aliases = getChatAliases(db, cleanChat)
+        val placeholders = aliases.joinToString(",") { "?" }
+        val args = aliases.toTypedArray() + cleanHash
+        db.rawQuery(
+            """
+            SELECT target_chat, parent_sha256, source_name, source_size, total_parts, first_message_id, completed_at
+            FROM $TABLE_COMPLETED_SPLIT_SETS
+            WHERE target_chat IN ($placeholders) AND LOWER(parent_sha256) = ?
+            ORDER BY completed_at DESC
+            LIMIT 1
+            """.trimIndent(),
+            args
+        ).use { c ->
+            if (c.moveToFirst()) {
+                val msgId = if (c.isNull(5)) null else c.getLong(5)
+                return CompletedSplitSetRecord(
+                    targetChat = c.getString(0),
+                    parentSha256 = c.getString(1),
+                    sourceName = c.getString(2),
+                    sourceSize = c.getLong(3),
+                    totalParts = c.getInt(4),
+                    firstMessageId = msgId,
+                    completedAt = c.getLong(6)
+                )
+            }
+        }
+        return null
+    }
+
+    fun recordSplitSetIfComplete(completedTask: UploadTask) {
+        val cleanHash = completedTask.parentSha256.trim().lowercase()
+        val cleanChat = completedTask.targetChat.trim()
+        if (cleanHash.isEmpty() || cleanChat.isEmpty() || completedTask.splitTotalParts <= 0) return
+        val db = writableDatabase
+        val aliases = getChatAliases(db, cleanChat)
+        val placeholders = aliases.joinToString(",") { "?" }
+        val args = aliases.toTypedArray() + cleanHash
+
+        val completedByName = linkedMapOf<String, Pair<Long, Long?>>()
+        var requiredParts = completedTask.splitTotalParts
+        var canonicalSourceName = completedTask.sourceName.trim()
+        var canonicalSourceSize = completedTask.sourceSize
+
+        db.rawQuery(
+            """
+            SELECT file_name, file_size, telegram_message_id, source_name, source_size, split_total_parts
+            FROM $TABLE_TASKS
+            WHERE target_chat IN ($placeholders)
+              AND LOWER(parent_sha256) = ?
+              AND status = 'completed'
+              AND split_total_parts > 0
+            ORDER BY id ASC
+            """.trimIndent(),
+            args
+        ).use { c ->
+            while (c.moveToNext()) {
+                val fname = c.getString(0)?.trim().orEmpty()
+                if (fname.isEmpty() || fname.endsWith(".RESTORE_INFO.txt", ignoreCase = true)) continue
+                val fsize = c.getLong(1)
+                val msgId = if (c.isNull(2)) null else c.getLong(2)
+                val sName = c.getString(3)?.trim().orEmpty()
+                val sSize = c.getLong(4)
+                val totParts = c.getInt(5)
+                if (totParts > requiredParts) requiredParts = totParts
+                if (canonicalSourceName.isEmpty() && sName.isNotEmpty()) canonicalSourceName = sName
+                if (canonicalSourceSize <= 0L && sSize > 0L) canonicalSourceSize = sSize
+                val key = fname.lowercase()
+                if (key !in completedByName) {
+                    completedByName[key] = fsize to msgId
+                } else {
+                    val existingMsg = completedByName[key]?.second
+                    if (existingMsg == null && msgId != null) {
+                        completedByName[key] = fsize to msgId
+                    }
+                }
+            }
+        }
+
+        if (completedByName.size < requiredParts) return
+
+        val firstMsgId = completedByName.values.mapNotNull { it.second }.filter { it > 0L }.minOrNull()
+        val finalSourceName = canonicalSourceName.ifEmpty { completedTask.fileName }
+        val finalSourceSize = if (canonicalSourceSize > 0L) canonicalSourceSize else completedByName.values.sumOf { it.first }
+        val cv = ContentValues().apply {
+            put("target_chat", cleanChat)
+            put("parent_sha256", cleanHash)
+            put("source_name", finalSourceName)
+            put("source_size", finalSourceSize)
+            put("total_parts", requiredParts)
+            if (firstMsgId != null) put("first_message_id", firstMsgId) else putNull("first_message_id")
+            put("completed_at", System.currentTimeMillis())
+        }
+        db.insertWithOnConflict(TABLE_COMPLETED_SPLIT_SETS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    /**
+     * Removes a completed upload record from local history (upload_tasks completed rows,
+     * synced_files, and completed_split_sets) so the user can re-upload a file that was deleted
+     * inside Telegram without disabling global duplicate protection. Never touches Telegram or phone files.
+     */
+    fun forgetCompletedRecord(
+        targetChat: String,
+        fileName: String,
+        fileSize: Long,
+        messageId: Long? = null,
+        parentSha256: String = ""
+    ): Int {
+        val cleanChat = targetChat.trim()
+        if (cleanChat.isEmpty()) return 0
+        val db = writableDatabase
+        val aliases = getChatAliases(db, cleanChat)
+        val placeholders = aliases.joinToString(",") { "?" }
+        val aliasArgs = aliases.toTypedArray()
+        val normName = fileName.trim().lowercase()
+        val normHash = parentSha256.trim().lowercase()
+        var removed = 0
+
+        if (normName.isNotEmpty() && fileSize > 0L) {
+            removed += db.delete(
+                TABLE_TASKS,
+                "status = 'completed' AND target_chat IN ($placeholders) AND LOWER(file_name) = ? AND file_size = ?",
+                aliasArgs + arrayOf(normName, fileSize.toString())
+            )
+            removed += db.delete(
+                TABLE_SYNCED_FILES,
+                "target_chat IN ($placeholders) AND LOWER(file_name) = ? AND (file_size = ? OR original_file_size = ?)",
+                aliasArgs + arrayOf(normName, fileSize.toString(), fileSize.toString())
+            )
+        }
+        if (messageId != null && messageId > 0L) {
+            removed += db.delete(
+                TABLE_TASKS,
+                "status = 'completed' AND target_chat IN ($placeholders) AND telegram_message_id = ?",
+                aliasArgs + arrayOf(messageId.toString())
+            )
+            removed += db.delete(
+                TABLE_SYNCED_FILES,
+                "target_chat IN ($placeholders) AND telegram_message_id = ?",
+                aliasArgs + arrayOf(messageId.toString())
+            )
+        }
+        if (normHash.isNotEmpty()) {
+            removed += db.delete(
+                TABLE_COMPLETED_SPLIT_SETS,
+                "target_chat IN ($placeholders) AND LOWER(parent_sha256) = ?",
+                aliasArgs + arrayOf(normHash)
+            )
+        } else if (normName.isNotEmpty() && fileSize > 0L) {
+            removed += db.delete(
+                TABLE_COMPLETED_SPLIT_SETS,
+                "target_chat IN ($placeholders) AND LOWER(source_name) = ? AND source_size = ?",
+                aliasArgs + arrayOf(normName, fileSize.toString())
+            )
+        }
+        return removed
+    }
+
+    fun forgetSplitSet(targetChat: String, parentSha256: String): Int {
+        val cleanChat = targetChat.trim()
+        val normHash = parentSha256.trim().lowercase()
+        if (cleanChat.isEmpty() || normHash.isEmpty()) return 0
+        val db = writableDatabase
+        val aliases = getChatAliases(db, cleanChat)
+        val placeholders = aliases.joinToString(",") { "?" }
+        return db.delete(
+            TABLE_COMPLETED_SPLIT_SETS,
+            "target_chat IN ($placeholders) AND LOWER(parent_sha256) = ?",
+            aliases.toTypedArray() + arrayOf(normHash)
+        )
+    }
+
+    fun findCompletedMessageId(targetChat: String, fileName: String, fileSize: Long): Long? {
+        val cleanChat = targetChat.trim()
+        val normName = fileName.trim().lowercase()
+        if (cleanChat.isEmpty() || normName.isEmpty() || fileSize <= 0L) return null
+        val db = readableDatabase
+        val aliases = getChatAliases(db, cleanChat)
+        val placeholders = aliases.joinToString(",") { "?" }
+        db.rawQuery(
+            """
+            SELECT telegram_message_id FROM $TABLE_TASKS
+            WHERE status = 'completed' AND target_chat IN ($placeholders)
+              AND LOWER(file_name) = ? AND file_size = ? AND telegram_message_id IS NOT NULL
+            ORDER BY id DESC LIMIT 1
+            """.trimIndent(),
+            aliases.toTypedArray() + arrayOf(normName, fileSize.toString())
+        ).use { c ->
+            if (c.moveToFirst() && !c.isNull(0)) return c.getLong(0)
+        }
+        db.rawQuery(
+            """
+            SELECT telegram_message_id FROM $TABLE_SYNCED_FILES
+            WHERE target_chat IN ($placeholders)
+              AND LOWER(file_name) = ? AND (file_size = ? OR original_file_size = ?) AND telegram_message_id IS NOT NULL
+            ORDER BY synced_at DESC LIMIT 1
+            """.trimIndent(),
+            aliases.toTypedArray() + arrayOf(normName, fileSize.toString(), fileSize.toString())
+        ).use { c ->
+            if (c.moveToFirst() && !c.isNull(0)) return c.getLong(0)
+        }
+        return null
+    }
+
     fun recoverInterruptedTasks() {
         val db = writableDatabase
         val cv = ContentValues().apply {
@@ -899,7 +1362,13 @@ class AppDatabaseHelper private constructor(context: Context) :
             else c.getLong(c.getColumnIndexOrThrow("completed_at")),
             sessionId = c.getColumnIndex("session_id").takeIf { it != -1 }?.let { c.getString(it) ?: "" } ?: "",
             sequenceOrder = c.getColumnIndex("sequence_order").takeIf { it != -1 }?.let { c.getInt(it) } ?: 0,
-            skipOrderHold = c.getColumnIndex("skip_order_hold").takeIf { it != -1 }?.let { c.getInt(it) == 1 } ?: false
+            skipOrderHold = c.getColumnIndex("skip_order_hold").takeIf { it != -1 }?.let { c.getInt(it) == 1 } ?: false,
+            parentSha256 = c.getColumnIndex("parent_sha256").takeIf { it != -1 }?.let { c.getString(it) ?: "" } ?: "",
+            splitTotalParts = c.getColumnIndex("split_total_parts").takeIf { it != -1 }?.let { c.getInt(it) } ?: 0,
+            sourceName = c.getColumnIndex("source_name").takeIf { it != -1 }?.let { c.getString(it) ?: "" } ?: "",
+            sourceSize = c.getColumnIndex("source_size").takeIf { it != -1 }?.let { c.getLong(it) } ?: 0L,
+            relayedMacTaskId = c.getColumnIndex("relayed_mac_task_id").takeIf { it != -1 }?.let { c.getLong(it) } ?: 0L,
+            relayedMacUrl = c.getColumnIndex("relayed_mac_url").takeIf { it != -1 }?.let { c.getString(it) ?: "" } ?: ""
         )
     }
 
@@ -1021,7 +1490,8 @@ class AppDatabaseHelper private constructor(context: Context) :
             dialogs = dialogs,
             hiddenDialogs = hiddenDialogs,
             migrations = migrations,
-            completedFiles = filesByKey.values.toList()
+            completedFiles = filesByKey.values.toList(),
+            splitSets = getAllCompletedSplitSetsForSync().map { it.copy(targetChat = resolveTarget(it.targetChat)) }
         )
     }
 
@@ -1137,5 +1607,96 @@ class AppDatabaseHelper private constructor(context: Context) :
         } finally {
             db.endTransaction()
         }
+        if (snapshot.splitSets.isNotEmpty()) {
+            upsertCompletedSplitSets(snapshot.splitSets)
+        }
+    }
+
+    // Notifications History (latest 500 redacted entries)
+    fun insertNotification(
+        eventType: String,
+        title: String,
+        body: String,
+        level: String = "info",
+        telegramSent: Boolean = false
+    ): Long {
+        val db = writableDatabase
+        val cv = ContentValues().apply {
+            put("event_type", eventType)
+            put("title", title)
+            put("body", body)
+            put("level", level)
+            put("telegram_sent", if (telegramSent) 1 else 0)
+            put("is_read", 0)
+            put("created_at", System.currentTimeMillis())
+        }
+        val id = db.insert(TABLE_NOTIFICATIONS, null, cv)
+        try {
+            db.execSQL(
+                "DELETE FROM $TABLE_NOTIFICATIONS WHERE id NOT IN (SELECT id FROM $TABLE_NOTIFICATIONS ORDER BY id DESC LIMIT 500)"
+            )
+        } catch (_: Exception) {}
+        return id
+    }
+
+    fun getNotifications(limit: Int = 150): List<NotificationRecord> {
+        val list = mutableListOf<NotificationRecord>()
+        readableDatabase.rawQuery(
+            "SELECT id, event_type, title, body, level, telegram_sent, is_read, created_at FROM $TABLE_NOTIFICATIONS ORDER BY id DESC LIMIT ?",
+            arrayOf(limit.coerceIn(1, 500).toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    NotificationRecord(
+                        id = c.getLong(0),
+                        eventType = c.getString(1) ?: "",
+                        title = c.getString(2) ?: "",
+                        body = c.getString(3) ?: "",
+                        level = c.getString(4) ?: "info",
+                        telegramSent = c.getInt(5) == 1,
+                        isRead = c.getInt(6) == 1,
+                        createdAt = c.getLong(7)
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    fun getUnreadNotificationsCount(): Int {
+        readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM $TABLE_NOTIFICATIONS WHERE is_read = 0",
+            null
+        ).use { c ->
+            return if (c.moveToFirst()) c.getInt(0) else 0
+        }
+    }
+
+    fun markAllNotificationsRead(): Int {
+        val cv = ContentValues().apply { put("is_read", 1) }
+        return writableDatabase.update(TABLE_NOTIFICATIONS, cv, "is_read = 0", null)
+    }
+
+    fun clearNotifications(): Int {
+        return writableDatabase.delete(TABLE_NOTIFICATIONS, null, null)
+    }
+
+    fun getDatabaseDiskUsage(context: Context): Long {
+        val baseFile = context.getDatabasePath(DATABASE_NAME)
+        var total = 0L
+        listOf("", "-wal", "-shm").forEach { suffix ->
+            val f = java.io.File(baseFile.absolutePath + suffix)
+            if (f.exists() && f.isFile) total += f.length()
+        }
+        return total
+    }
+
+    fun vacuumDatabase(context: Context): Long {
+        val before = getDatabaseDiskUsage(context)
+        try {
+            writableDatabase.execSQL("VACUUM")
+        } catch (_: Exception) {}
+        val after = getDatabaseDiskUsage(context)
+        return (before - after).coerceAtLeast(0L)
     }
 }
